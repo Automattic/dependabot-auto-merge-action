@@ -7,6 +7,9 @@ on:
             - '.github/workflows/**'
             - 'scripts/**'
             - 'tests/**'
+            # The telemetry contract lives here and the bats suite checks it,
+            # so a change to the schema or the validator has to run the suite.
+            - 'docs/telemetry/**'
             - 'src/**'
             - 'bin/**'
             - 'composer.json'
@@ -79,6 +82,8 @@ jobs:
             - name: Run tests
               run: |
                   command -v jq >/dev/null || sudo apt-get install -y jq
+                  # tests/telemetry-contract.bats runs docs/telemetry/validate.mjs.
+                  command -v node >/dev/null || sudo apt-get install -y nodejs
                   bats tests/
               shell: bash
 
