@@ -755,6 +755,93 @@ jobs:
               # suite can drive the extracted script with exactly these flags.
               shell: bash
               run: |
+                  # fail_closed REASON: no score covers the PR, so route it to
+                  # review and say why in the routing comment.
+                  fail_closed() {
+                      {
+                          echo "available=false"
+                          echo "pass=false"
+                          echo "reason=$(printf '%s' "$1" | tr -d '\r\n')"
+                      } >> "$GITHUB_OUTPUT"
+                      echo "Gate 3 fails closed: $1."
+                      exit 0
+                  }
+
+                  # fetch-metadata lists only the dependencies Dependabot set
+                  # out to update. To fix an indirect one Dependabot may also
+                  # bump direct dependencies in the manifest (baymax#128 raised
+                  # mocha a major to fix serialize-javascript), and those reach
+                  # neither updated-dependencies-json nor dependency-type. So
+                  # read the manifests in the PR's diff and fail closed on any
+                  # direct change fetch-metadata did not list.
+                  if ! FILES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" 2>&1); then
+                      echo "::warning::Gate 3: could not list the files in PR #$PR_NUMBER. $(echo "$FILES" | head -c 300 | tr '\n' ' ')"
+                      fail_closed "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
+                  fi
+
+                  # A changed line counts as a dependency change when it is a
+                  # one-line `"key": "value"` pair and either sits in a
+                  # dependency block, or sits where the hunk shows no block
+                  # header and its key is not package metadata such as
+                  # `version`. A hunk often starts inside a block, so an
+                  # unknown block counts rather than being skipped. An object
+                  # nested in a dependency block, such as one package's entry
+                  # in `overrides`, stays in it. Lines in any other visible
+                  # block (`scripts`, `config`, `extra`) do not count. A key whose value differs between the removed
+                  # and added lines changed, and so did one on only one side.
+                  # GitHub omits `patch` from large diffs, and a manifest with
+                  # no patch cannot be checked.
+                  # --paginate prints one array per page, so they are added up.
+                  if ! MANIFESTS=$(jq -c -s --argjson listed "$(jq -c '[.[]?.dependencyName?] | map(strings)' <<<"$UPDATED_DEPENDENCIES" 2>/dev/null || echo '[]')" '
+                      def dep_blocks: ["dependencies", "devDependencies", "optionalDependencies",
+                                       "peerDependencies", "overrides", "resolutions",
+                                       "require", "require-dev"];
+                      def metadata: ["name", "version", "description", "license", "homepage",
+                                     "main", "type", "minimum-stability"];
+                      def changes:
+                          reduce (split("\n")[]) as $line ({block: null, old: {}, new: {}};
+                              if ($line | startswith("@@")) then .block = null
+                              elif ($line | test("^[ +-]\\s*\"[^\"]+\"\\s*:\\s*\\{\\s*$")) then
+                                  .block = (if .block != null and (.block | IN(dep_blocks[])) then .block
+                                            else ($line | capture("\"(?<k>[^\"]+)\"").k) end)
+                              elif ($line | test("^[ +-]\\s*\\}")) then .block = null
+                              elif ($line | test("^[+-]\\s*\"[^\"]+\"\\s*:\\s*\"[^\"]*\"\\s*,?\\s*$")) then
+                                  ($line | capture("^(?<side>[+-])\\s*\"(?<k>[^\"]+)\"\\s*:\\s*\"(?<v>[^\"]*)\"")) as $m
+                                  | if (.block != null and (.block | IN(dep_blocks[])))
+                                       or (.block == null and ($m.k | IN(metadata[]) | not)) then
+                                        if $m.side == "-" then .old[$m.k] = $m.v else .new[$m.k] = $m.v end
+                                    else . end
+                              else . end)
+                          | . as $s
+                          | [($s.old + $s.new) | keys[] | select($s.old[.] != $s.new[.])
+                             | {name: ., from: $s.old[.], to: $s.new[.]}];
+                      if all(.[]; type == "array") then add // [] else error("not a list of files") end
+                      | [.[] | select(.status != "removed"
+                                      and (.filename | split("/") | last | IN("package.json", "composer.json")))]
+                      | {files: [.[].filename],
+                         unpatched: [.[] | select(.patch == null) | .filename],
+                         unlisted: [.[] | select(.patch != null) | .filename as $file
+                                    | .patch | changes[]
+                                    | select(.name | IN($listed[]) | not) | . + {file: $file}]}
+                      ' <<<"$FILES" 2>&1); then
+                      echo "::warning::Gate 3: could not read the files in PR #$PR_NUMBER. $(echo "$MANIFESTS" | head -c 300 | tr '\n' ' ')"
+                      fail_closed "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
+                  fi
+
+                  UNPATCHED=$(jq -r '.unpatched | join(", ")' <<<"$MANIFESTS")
+                  if [ -n "$UNPATCHED" ]; then
+                      fail_closed "GitHub sent no diff for $UNPATCHED, so unlisted direct dependency changes cannot be ruled out"
+                  fi
+                  UNLISTED=$(jq -r '
+                      .unlisted | group_by(.file)
+                      | map("\(.[0].file) (" + (map(if .from == null then "\(.name) added at \(.to)"
+                                   elif .to == null then "\(.name) \(.from) removed"
+                                   else "\(.name) \(.from) → \(.to)" end) | join(", ")) + ")")
+                      | join(" and ")' <<<"$MANIFESTS")
+                  if [ -n "$UNLISTED" ]; then
+                      fail_closed "the PR also changes direct dependencies in $UNLISTED, which have no compatibility score"
+                  fi
+
                   # fetch-metadata sets dependency-type to the most direct type
                   # across all updated dependencies, ranked direct:production,
                   # direct:development, indirect. So `indirect` means nothing
@@ -762,7 +849,14 @@ jobs:
                   # `unknown` and empty included, because failing to classify a
                   # PR must not be a way around the gate. fetch-metadata cannot
                   # score transitive dependencies, and the age gate is their
-                  # timing safeguard.
+                  # timing safeguard. The shortcut holds only when no manifest
+                  # changed. A manifest change in an indirect-only PR found
+                  # nothing above, so the patch reading may have missed it, and
+                  # it fails closed rather than trusting that.
+                  CHANGED_MANIFESTS=$(jq -r '.files | join(", ")' <<<"$MANIFESTS")
+                  if [ "$DEPENDENCY_TYPE" = "indirect" ] && [ -n "$CHANGED_MANIFESTS" ]; then
+                      fail_closed "the PR changes $CHANGED_MANIFESTS, but fetch-metadata lists only indirect dependencies, so the change could not be matched to a scored dependency"
+                  fi
                   if [ "$DEPENDENCY_TYPE" = "indirect" ]; then
                       echo "pass=true" >> "$GITHUB_OUTPUT"
                       echo "Indirect dependencies only, so the compatibility check does not apply."
@@ -821,6 +915,9 @@ jobs:
                   DEPENDENCY_TYPE: ${{ steps.meta.outputs.dependency-type }}
                   UPDATED_DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}
                   THRESHOLD: ${{ inputs.compatibility-threshold }}
+                  PR_NUMBER: ${{ github.event.pull_request.number }}
+                  GH_TOKEN: ${{ github.token }}
+                  GH_ENTERPRISE_TOKEN: ${{ github.token }}
 
             # Metadata unavailable or gates 2/3 failed — label for human
             # review. The review and pending labels are mutually exclusive
@@ -847,6 +944,8 @@ jobs:
                       # on, the lowest-scored of a grouped PR. It is empty
                       # when the score came from PR metadata.
                       REASON="CVSS score ($CVSS${FALLBACK_GHSA:+, $FALLBACK_GHSA}) is below the threshold of $THRESHOLD"
+                  elif [ -n "$GATE3_REASON" ]; then
+                      REASON="$GATE3_REASON"
                   elif [ "$GATE3_AVAILABLE" == "false" ]; then
                       # A missing score gets its own reason. fetch-metadata
                       # reports it as 0, which would otherwise read as a real
@@ -899,6 +998,7 @@ jobs:
                   REPORTED_CVSS: ${{ steps.cvss.outputs.reported }}
                   THRESHOLD: ${{ inputs.cvss-threshold }}
                   GATE3_AVAILABLE: ${{ steps.gate3.outputs.available }}
+                  GATE3_REASON: ${{ steps.gate3.outputs.reason }}
                   COMPAT_SCORE: ${{ steps.gate3.outputs.score }}
                   COMPAT_DEPENDENCY: ${{ steps.gate3.outputs.dependency }}
                   COMPAT_THRESHOLD: ${{ inputs.compatibility-threshold }}
