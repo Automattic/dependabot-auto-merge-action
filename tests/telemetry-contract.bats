@@ -90,6 +90,11 @@ only_problem() {
     only_problem 'field compat_score value 0 is below minimum 1'
 }
 
+@test "a merge mode is the input's own spelling, not a snake_case one" {
+    reject merge-mode-underscored
+    only_problem 'field merge_mode value "human_only" is outside ["unattended","human-only"]'
+}
+
 # --- outcome bookkeeping --------------------------------------------------
 
 @test "an outcome missing its required reason code is rejected" {

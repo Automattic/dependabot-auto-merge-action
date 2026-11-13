@@ -42,6 +42,21 @@
     "fail_reason": "classic_protection_unverifiable"
   },
 
+  "preflight_warn_human_only": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "preflight_warn",
+    "job": "preflight",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/1234567906",
+    "event_action": "opened",
+    "duration": 8.7,
+    "merge_mode": "human-only",
+    "fail_reason": "auto_merge_disabled"
+  },
+
   "fast_track": {
     "feature": "dependabot_auto_merge",
     "source": "dependabot-auto-merge",

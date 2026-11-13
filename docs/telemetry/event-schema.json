@@ -7,7 +7,7 @@
 
   "outcomes": {
     "preflight_pass": { "job": "preflight", "success": true, "severity": "info", "message": "preflight_passed" },
-    "preflight_warn": { "job": "preflight", "success": true, "severity": "warning", "message": "preflight_unverifiable" },
+    "preflight_warn": { "job": "preflight", "success": true, "severity": "warning", "message": "preflight_warned" },
     "preflight_fail": { "job": "preflight", "success": false, "severity": "error", "message": "preflight_failed" },
 
     "fast_track": { "job": "evaluate_pr", "success": true, "severity": "info", "message": "fast_tracked" },
@@ -35,8 +35,8 @@
   },
 
   "fail_reasons": {
-    "preflight_fail": ["auto_merge_disabled", "no_required_checks", "repo_metadata_unreadable"],
-    "preflight_warn": ["auto_merge_unverifiable", "classic_protection_unverifiable", "rulesets_unreadable"],
+    "preflight_fail": ["auto_merge_disabled", "no_required_checks", "repo_metadata_unreadable", "invalid_merge_mode"],
+    "preflight_warn": ["auto_merge_unverifiable", "classic_protection_unverifiable", "rulesets_unreadable", "auto_merge_disabled", "no_required_checks"],
     "compat_unavailable": ["no_usable_score", "no_direct_dependencies", "metadata_unreadable"],
     "evaluate_error": ["fast_track_read_failed", "comment_read_failed", "app_token_mint_failed", "alerts_api_failed", "gate_step_failed", "labeling_failed", "eligibility_write_failed", "unknown"],
     "scheduled_merge_skipped": ["no_eligibility_evidence", "eligibility_withdrawn", "not_mergeable_yet", "auto_merge_enabled"],
@@ -59,6 +59,7 @@
     "event_action":       { "type": "string", "required": false, "enum": ["opened", "synchronize", "reopened", "labeled", "unlabeled", "auto_merge_enabled", "schedule"], "destination": "properties", "note": "auto_merge_enabled is in the README caller's types, so a fast-track is evaluated as it happens. unlabeled is no longer in the README caller, but a caller that still lists it sends it, and rejecting it would lose the event." },
     "duration":           { "type": "number", "required": false, "destination": "top_level" },
     "fail_reason":        { "type": "string", "required": false, "nullable": true, "destination": "properties" },
+    "merge_mode":         { "type": "string", "required": false, "enum": ["unattended", "human-only"], "destination": "properties", "note": "The caller's merge-mode input, on every job's event. Optional because a caller before v1.9 has no mode to report. In human-only mode preflight warns rather than fails on auto_merge_disabled and no_required_checks, since nothing merges unattended." },
 
     "ghsa_id":            { "type": "string", "required": false, "pattern": "^GHSA-", "destination": "properties" },
     "gate1_source":       { "type": "string", "required": false, "enum": ["pr_metadata", "alerts_api"], "destination": "properties", "note": "fetch-metadata runs with its alert lookup off, so it names no advisory and the workflow reports alerts_api today. pr_metadata stays for the event a later lookup change would produce." },

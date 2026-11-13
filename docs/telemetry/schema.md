@@ -3,7 +3,7 @@
 Machine-checked. `node docs/telemetry/validate.mjs` validates every example in `examples.json` against `event-schema.json`, against the log2logstash whitelist, and against the field types `feature:ai_review` already writes into the same index. The bats suite runs it in both directions, so `bats tests/telemetry-contract.bats` is the shorter command.
 
 ```
-Checked 18 example payloads against 15 declared outcomes.
+Checked 19 example payloads against 15 declared outcomes.
 Largest body 715 bytes, cap 8192.
 No problems found.
 ```
@@ -13,7 +13,7 @@ Sources read rather than assumed, both on github.a8c.com:
 - `wpcom` at `wp-content/lib/log2logstash/log2logstash.php` for the allowed parameters and the type casts.
 - `wpcom` at `wp-content/rest-api-plugins/endpoints/ai-review-telemetry.php`, added in PR 219949, for the existing field types in the shared index.
 
-The outcomes and fields describe the workflow as of v1.8.2. The contract was first drafted against v1.6, and the revision is described under "What changed since the first draft" below.
+The outcomes and fields describe the workflow as of v1.9. The contract was first drafted against v1.6, and the revision is described under "What changed since the first draft" below.
 
 ## Request
 
@@ -66,6 +66,18 @@ Fifteen, each pinned to one job.
 - Scheduled merge: `scheduled_merge_merged`, `scheduled_merge_skipped`, `scheduled_merge_failed`, `scheduled_merge_evidence_unreadable`
 
 `success` is false for four of them, `preflight_fail`, `evaluate_error`, `scheduled_merge_failed` and `scheduled_merge_evidence_unreadable`. A PR routed to human review is the action working correctly, so every gate outcome stays `success: true` and `severity: info`. That keeps a review-routing spike out of any failure alert, and `cvss_unavailable` gets its own panel and its own alert instead.
+
+## Merge mode
+
+v1.9 added the `merge-mode` input, and every job's event carries it as `merge_mode`, either `unattended` or `human-only`. The field is optional, since a caller older than v1.9 has no mode to report.
+
+The mode changes what preflight reports.
+
+- In `human-only` mode nothing merges unattended, so "Allow auto-merge" being off or the default branch naming no required check is a warning, not a failure. The event is `preflight_warn` with `fail_reason` `auto_merge_disabled` or `no_required_checks`, the same reasons `preflight_fail` uses in `unattended` mode. The `preflight_warn_human_only` example shows one.
+- A mode other than the two fails preflight on every run, as `preflight_fail` with `invalid_merge_mode`.
+- A scheduled run in `human-only` mode skips preflight and the scheduled merge at the job level, so it sends no event at all.
+
+`preflight_warn` reports `preflight_warned` as its message. It was `preflight_unverifiable`, which stopped being true once a warning could mean a known finding in `human-only` mode rather than a setting the token cannot see.
 
 ## Four outcomes the gate sequence does not suggest
 
@@ -123,6 +135,6 @@ Long term trend data does not live here. Logstash retention caps at six months, 
 
 ## Negative fixtures
 
-`validate.mjs` takes an optional path to an alternative examples file, which is how `tests/telemetry-contract/` is driven. Nine fixtures, one deliberate defect each, asserted by `tests/telemetry-contract.bats` on the exact message the validator produces. A fixture that starts failing for a different reason has stopped testing what it was written to test, so the assertion counts the problems as well as matching them.
+`validate.mjs` takes an optional path to an alternative examples file, which is how `tests/telemetry-contract/` is driven. Ten fixtures, one deliberate defect each, asserted by `tests/telemetry-contract.bats` on the exact message the validator produces. A fixture that starts failing for a different reason has stopped testing what it was written to test, so the assertion counts the problems as well as matching them.
 
 The coverage check that every declared outcome has an example runs only over `examples.json`. Over a fixture it would report every declared outcome as uncovered, and those errors alone would keep the run red after the defect the fixture exists to catch was fixed.
