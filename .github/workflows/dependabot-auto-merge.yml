@@ -248,13 +248,17 @@ jobs:
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                   }
+                  # merge_mode only when it is a mode, so the event for a
+                  # mistyped one still meets the contract.
                   base() {
                       jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
                           --arg host "${GITHUB_SERVER_URL#https://}" \
                           --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg mode "${MERGE_MODE:-}" \
                           '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
                             job: $job, repo: $repo, github_host: $host,
-                            ci_provider: "github_actions", build_url: $url}'
+                            ci_provider: "github_actions", build_url: $url}
+                           + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
                   echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
                   # No outcome means the check step stopped before writing
@@ -268,6 +272,7 @@ jobs:
                   OUTCOME: ${{ steps.preflight-checks.outputs.outcome }}
                   REASON: ${{ steps.preflight-checks.outputs.reason }}
                   EVENT_ACTION: ${{ inputs.event-name == 'schedule' && 'schedule' || github.event.action }}
+                  MERGE_MODE: ${{ inputs.merge-mode }}
 
     # Runs on every Dependabot PR event. Checks eligibility gates and labels
     # the PR accordingly. The age gate is handled by the scheduled job below.
@@ -1319,13 +1324,17 @@ jobs:
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                   }
+                  # merge_mode only when it is a mode, so the event for a
+                  # mistyped one still meets the contract.
                   base() {
                       jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
                           --arg host "${GITHUB_SERVER_URL#https://}" \
                           --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg mode "${MERGE_MODE:-}" \
                           '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
                             job: $job, repo: $repo, github_host: $host,
-                            ci_provider: "github_actions", build_url: $url}'
+                            ci_provider: "github_actions", build_url: $url}
+                           + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
                   echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
 
@@ -1424,6 +1433,7 @@ jobs:
               env:
                   JOB_STATUS: ${{ job.status }}
                   EVENT_ACTION: ${{ github.event.action }}
+                  MERGE_MODE: ${{ inputs.merge-mode }}
                   PR: ${{ github.event.pull_request.number }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
                   FAST_TRACK: ${{ steps.fast-track.outputs.active }}
@@ -1652,13 +1662,17 @@ jobs:
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                   }
+                  # merge_mode only when it is a mode, so the event for a
+                  # mistyped one still meets the contract.
                   base() {
                       jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
                           --arg host "${GITHUB_SERVER_URL#https://}" \
                           --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg mode "${MERGE_MODE:-}" \
                           '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
                             job: $job, repo: $repo, github_host: $host,
-                            ci_provider: "github_actions", build_url: $url}'
+                            ci_provider: "github_actions", build_url: $url}
+                           + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
                   echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
                   [ -s "$TELEMETRY_FILE" ] || { echo "No PR was decided on this run." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
@@ -1672,3 +1686,4 @@ jobs:
                   MERGE_METHOD: ${{ inputs.merge-method }}
                   AGE_DAYS: ${{ inputs.age-days }}
                   TELEMETRY_FILE: ${{ runner.temp }}/dependabot-auto-merge-telemetry.jsonl
+                  MERGE_MODE: ${{ inputs.merge-mode }}

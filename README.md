@@ -535,6 +535,8 @@ Each job ends with a "Record telemetry" step. It builds one event per job, or on
 
 Nothing is sent yet. The transport is still being decided, so the events go no further than the run, and they expire with its logs. Callers need no input, secret or egress rule for this. The step runs whatever the job's result, so a failed run is still counted, and it can never fail the job.
 
+Every event carries the caller's `merge-mode` as `merge_mode`. In `human-only` mode a preflight finding is a `preflight_warn` with the same reason, `auto_merge_disabled` or `no_required_checks`, that fails preflight in `unattended` mode. A mode other than the two is a `preflight_fail` with `invalid_merge_mode`, and its event carries no `merge_mode`. A scheduled run in `human-only` mode skips preflight and the scheduled merge, so it records nothing.
+
 To check an event against the contract, copy it from the log into a file as `{"name": <event>}` and run `node docs/telemetry/validate.mjs <file>`.
 
 ## Security notes

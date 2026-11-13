@@ -37,6 +37,7 @@ setup() {
     export GITHUB_REPOSITORY="acme/widgets"
     export GITHUB_SERVER_URL="https://github.com"
     export GITHUB_RUN_ID=1234567897
+    export MERGE_MODE=unattended
     export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md"
     : >"$GITHUB_STEP_SUMMARY"
 }
@@ -84,6 +85,7 @@ preflight() {
     [ "$(field fail_reason)" = "<absent>" ]
     [ "$(field job)" = "preflight" ]
     [ "$(field build_url)" = "https://github.com/acme/widgets/actions/runs/1234567897" ]
+    [ "$(field merge_mode)" = "unattended" ]
     valid
 }
 
@@ -97,6 +99,21 @@ preflight() {
     EVENT_ACTION=schedule preflight preflight_fail auto_merge_disabled
     [ "$(field fail_reason)" = "auto_merge_disabled" ]
     [ "$(field event_action)" = "schedule" ]
+    valid
+}
+
+@test "a human-only preflight warns with the reason unattended mode fails on" {
+    MERGE_MODE=human-only preflight preflight_warn no_required_checks
+    [ "$(field outcome)" = "preflight_warn" ]
+    [ "$(field fail_reason)" = "no_required_checks" ]
+    [ "$(field merge_mode)" = "human-only" ]
+    valid
+}
+
+@test "an unrecognised merge mode fails and reports no mode" {
+    MERGE_MODE=human_only preflight preflight_fail invalid_merge_mode
+    [ "$(field fail_reason)" = "invalid_merge_mode" ]
+    [ "$(field merge_mode)" = "<absent>" ]
     valid
 }
 
@@ -145,6 +162,15 @@ evaluate() {
     [ "$(field cvss_effective)" = "9.8" ]
     [ "$(field compat_score)" = "94" ]
     [ "$(field eligibility_withdrawn)" = "false" ]
+    [ "$(field merge_mode)" = "unattended" ]
+    valid
+}
+
+@test "a human-only evaluation runs the same gates and reports its mode" {
+    evaluation
+    MERGE_MODE=human-only evaluate
+    [ "$(field outcome)" = "pending" ]
+    [ "$(field merge_mode)" = "human-only" ]
     valid
 }
 
@@ -311,6 +337,7 @@ scheduled() {
     [ "$(events | wc -l)" -eq 4 ]
     [ "$(events | jq -r .job | sort -u)" = "scheduled_merge" ]
     [ "$(events | head -1 | jq -r '.merge_method, .age_days_config, .event_action' | paste -sd' ' -)" = "squash 7 schedule" ]
+    [ "$(events | jq -r .merge_mode | sort -u)" = "unattended" ]
     valid
 }
 
