@@ -179,7 +179,7 @@ The workflow needs three labels to exist in your repo. Create them once:
 
 ```bash
 gh label create "security-fast-track" --color "0075ca" --description "Marks a PR where a person enabled auto-merge, bypassing the gates"
-gh label create "auto-merge-pending"  --color "e4e669" --description "Passed all gates; awaiting age gate"
+gh label create "auto-merge-pending"  --color "e4e669" --description "Passed all gates; ready to merge after the age gate"
 gh label create "sirt-review-required" --color "d93f0b" --description "Requires human security review"
 ```
 
@@ -266,7 +266,7 @@ With `--org`, the audit guesses an owning team for each repository: the smallest
 | `merge-mode` | string | `'unattended'` | `unattended` or `human-only`. See [Merge modes](#merge-modes). Any other value fails preflight. From v1.9. |
 | `fast-track-label` | string | `'security-fast-track'` | Marker label applied when a person enables auto-merge on a PR. Applying it by hand does nothing. |
 | `review-label` | string | `'sirt-review-required'` | Label applied when a PR fails a gate. |
-| `pending-label` | string | `'auto-merge-pending'` | Label applied when a PR passes all gates and is waiting for the age gate. |
+| `pending-label` | string | `'auto-merge-pending'` | Label applied when a PR passes all gates. In `unattended` mode the scheduled job merges it after the age gate. In `human-only` mode a person reviews and merges it. |
 | `review-team` | string | `''` | GitHub team slug (`org/team`) @-mentioned in review-required comments. Optional, but without it nobody is told a PR needs review. |
 | `runner` | string | `''` | Optional. Runner labels for every job, as a JSON array such as `'["self-hosted","secex","gha-runner-2cpu-4gb"]'`. Empty picks `ubuntu-latest` on github.com and a SecEx runner on github.a8c.com. |
 
