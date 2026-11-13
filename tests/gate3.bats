@@ -377,3 +377,20 @@ gate3() {
     grep -qxF 'GH_ENTERPRISE_TOKEN: ${{ github.token }}' <<<"$env"
     grep -qxF 'PR_NUMBER: ${{ github.event.pull_request.number }}' <<<"$env"
 }
+
+# --- the reason telemetry reports (QAO-778) ----------------------------------
+
+@test "an unavailable score says why, and a usable one says nothing" {
+    run gate3 direct:production "$(dependencies "$(dependency compatScore:=0)")"
+    [ "$(out reason)" = "no_usable_score" ]
+    : >"$GITHUB_OUTPUT"
+    run gate3 direct:production 'not json'
+    [ "$(out reason)" = "metadata_unreadable" ]
+    : >"$GITHUB_OUTPUT"
+    run gate3 direct:production '[]'
+    [ "$(out reason)" = "no_direct_dependencies" ]
+    : >"$GITHUB_OUTPUT"
+    run gate3 direct:production "$(dependencies "$(dependency compatScore:=90)")"
+    [ "$(out available)" = "true" ]
+    [ "$(out reason)" = "" ]
+}

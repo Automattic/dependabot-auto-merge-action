@@ -124,3 +124,20 @@ status_post_key() {
     run record true true
     [ "$status" -ne 0 ]
 }
+
+# --- what telemetry reports (QAO-778) ----------------------------------------
+
+@test "a withdrawal of evidence seen to exist is reported as withdrawn" {
+    : >"$GH_STUB_DIR/$(status_post_key)"
+    statuses_fixture "$HEAD" "$(commit_status success 'github-actions[bot]')"
+    record false
+    [ "$(out withdrawn)" = "true" ]
+}
+
+@test "a write over an unreadable status list is not reported as withdrawn" {
+    : >"$GH_STUB_DIR/$(status_post_key)"
+    echo "gh: HTTP 403" >"$GH_STUB_DIR/GET_repos_acme_widgets_commits_${HEAD}_statuses_per_page_100.err"
+    run record false
+    [ "$status" -eq 0 ]
+    [ "$(out withdrawn)" = "" ]
+}

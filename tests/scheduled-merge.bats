@@ -33,6 +33,8 @@ setup() {
     export AGE_DAYS=7
     export MERGE_METHOD=squash
     export MERGE_STATE_RETRY_SECONDS=0
+    export TELEMETRY_FILE="$BATS_TEST_TMPDIR/telemetry.jsonl"
+    : >"$TELEMETRY_FILE"
     mkdir -p "$GH_STUB_DIR"
     : >"$GH_STUB_LOG"
     PATH="$REPO_ROOT/tests/stubs:$PATH"
@@ -231,4 +233,57 @@ merge_step() {
     [ "$status" -ne 0 ]
     [ "$(log_count 'pr merge')" -eq 0 ]
     grep -qF '::error::Cannot read the merge state of PR #301' <<<"$output"
+}
+
+# --- what telemetry records (QAO-778) -----------------------------------------
+
+# The outcome and reason the step recorded for PR $1.
+recorded() {
+    jq -r --arg pr "$1" 'select(.pr == $pr) | "\(.outcome) \(.fail_reason // "-")"' "$TELEMETRY_FILE"
+}
+
+@test "a merged PR is recorded with its head and age" {
+    pending_pr_fixture "$HEAD"
+    statuses_fixture "$HEAD" "$(commit_status success 'github-actions[bot]')"
+    merge_step
+    [ "$(recorded 301)" = "scheduled_merge_merged -" ]
+    jq -e --arg h "$HEAD" '.pr_head_sha == $h and .pr_age_days > 7' "$TELEMETRY_FILE"
+}
+
+@test "each skip is recorded with the reason for it" {
+    pending_pr_fixture "$HEAD"
+    statuses_fixture "$HEAD"
+    run merge_step
+    [ "$(recorded 301)" = "scheduled_merge_skipped no_eligibility_evidence" ]
+
+    : >"$TELEMETRY_FILE"
+    statuses_fixture "$HEAD" "$(commit_status failure 'github-actions[bot]')"
+    run merge_step
+    [ "$(recorded 301)" = "scheduled_merge_skipped eligibility_withdrawn" ]
+
+    : >"$TELEMETRY_FILE"
+    statuses_fixture "$HEAD" "$(commit_status success 'github-actions[bot]')"
+    merge_state_fixture blocked
+    run merge_step
+    [ "$(recorded 301)" = "scheduled_merge_skipped not_mergeable_yet" ]
+
+    : >"$TELEMETRY_FILE"
+    pending_pr_fixture "$HEAD" ada
+    run merge_step
+    [ "$(recorded 301)" = "scheduled_merge_skipped auto_merge_enabled" ]
+}
+
+@test "a PR younger than the age gate is not recorded" {
+    jq -n --arg head "$HEAD" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '[{number: 302, createdAt: $now, headRefOid: $head,
+           labels: [{name: "auto-merge-pending"}]}]' >"$GH_STUB_DIR/pr_list"
+    merge_step
+    [ ! -s "$TELEMETRY_FILE" ]
+}
+
+@test "unreadable evidence is recorded as such" {
+    pending_pr_fixture "$HEAD"
+    echo "gh: HTTP 500" >"$GH_STUB_DIR/GET_repos_acme_widgets_commits_${HEAD}_statuses_per_page_100.err"
+    run merge_step
+    [ "$(recorded 301)" = "scheduled_merge_evidence_unreadable status_lookup_failed" ]
 }

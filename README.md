@@ -529,6 +529,14 @@ on:
 
 Limits of the evidence: any other workflow in your repo that holds `statuses: write` and uses `GITHUB_TOKEN` also writes as `github-actions[bot]`, so it could write this context. Only people who can already change workflows can set that up.
 
+## Telemetry
+
+Each job ends with a "Record telemetry" step. It builds one event per job, or one per PR from the scheduled merge, to the contract in [`docs/telemetry/`](docs/telemetry/schema.md), and writes it to the job log, on a line starting `telemetry: `, and to the job summary.
+
+Nothing is sent yet. The transport is still being decided, so the events go no further than the run, and they expire with its logs. Callers need no input, secret or egress rule for this. The step runs whatever the job's result, so a failed run is still counted, and it can never fail the job.
+
+To check an event against the contract, copy it from the log into a file as `{"name": <event>}` and run `node docs/telemetry/validate.mjs <file>`.
+
 ## Security notes
 
 - The workflow only acts on PRs authored by `app/dependabot`.
