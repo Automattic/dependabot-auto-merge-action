@@ -106,6 +106,7 @@ Authentication:
   Uses the gh CLI's credentials (gh auth login, or the GH_TOKEN env var).
   GH_TOKEN/GITHUB_TOKEN apply to github.com and ghe.com; for GitHub Enterprise
   Server set GH_HOST and GH_ENTERPRISE_TOKEN (or GITHUB_ENTERPRISE_TOKEN).
+  Without GH_HOST the audit targets github.com, whatever gh's default host is.
   Read access is enough. Checks you cannot see report `unknown`, so a run with
   a low-privilege token is still useful — it just answers less.
 
@@ -174,7 +175,7 @@ api() {
     local path=$1
     shift
     local -a args
-    args=("$path" "$@")
+    args=("$path" --hostname "$HOST" "$@")
     [[ $NO_CACHE == true ]] || args+=("--cache=$CACHE_TTL")
 
     : >"$API_ERR_FILE"
@@ -188,7 +189,7 @@ api_rest() {
     local path=$1
     shift
     local -a args
-    args=("$path" "-i" "$@")
+    args=("$path" --hostname "$HOST" "-i" "$@")
     [[ $NO_CACHE == true ]] || args+=("--cache=$CACHE_TTL")
 
     : >"$API_ERR_FILE"
@@ -381,8 +382,8 @@ preflight() {
     command -v jq >/dev/null 2>&1 || die 2 "jq not found — install it from https://jqlang.org"
     # Scope to the target host: plain 'gh auth status' fails if ANY configured
     # host is unreachable, even when the relevant one is fine.
-    gh auth status --hostname "${GH_HOST:-github.com}" >/dev/null 2>&1 ||
-        die 2 "gh is not authenticated to ${GH_HOST:-github.com} — run 'gh auth login' or set GH_TOKEN"
+    gh auth status --hostname "$HOST" >/dev/null 2>&1 ||
+        die 2 "gh is not authenticated to $HOST — run 'gh auth login' or set GH_TOKEN"
 
     local probe
     probe=$(api graphql -f query='query Viewer { viewer { login } rateLimit { remaining } }') ||
@@ -1142,7 +1143,7 @@ assemble() {
         --argjson include_forks "$INCLUDE_FORKS" \
         --argjson include_advisory_forks "$INCLUDE_ADVISORY_FORKS" \
         --arg audited_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg host "${GH_HOST:-github.com}" \
+        --arg host "$HOST" \
         '
         # Read from files rather than passed as arguments: on a large org
         # either one outgrows the 128 KB Linux allows a single argument.
@@ -1991,6 +1992,14 @@ while [[ $# -gt 0 ]]; do
         *)  die_usage "unexpected argument: $1" ;;
     esac
 done
+
+# Every call names its host. Without --hostname, gh api uses gh's default
+# host, which is the first configured host when github.com is not in the
+# config. A user logged in to GHES alone who reaches github.com via GH_TOKEN
+# passes the auth check below and then audits the GHES copies of the repos
+# under a github.com label. It is set before the worker branch because probe
+# workers inherit GH_HOST and need the same answer.
+HOST=${GH_HOST:-github.com}
 
 # The concurrent worker. Runs before any other validation so it stays cheap,
 # and writes to its own file because a record can exceed PIPE_BUF.
