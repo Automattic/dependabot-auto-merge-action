@@ -30,6 +30,9 @@ setup_file() {
         grep -q -- '--remove-label' "$step"
     done
     grep -q 'pr comment' "$REVIEW_STEP"
+    grep -q 'pr comment' "$PENDING_STEP"
+    grep -q '^build_mentions() {' "$REVIEW_STEP"
+    grep -q '^build_mentions() {' "$PENDING_STEP"
     [ -s "$MERGE_STEP" ]
     bash -n "$MERGE_STEP"
     grep -q 'fromdateiso8601' "$MERGE_STEP"
@@ -77,7 +80,7 @@ run_merge_step() {
 
 @test "the review notification posts even when the edit fails" {
     echo "GraphQL: Resource not accessible by integration" >"$GH_STUB_DIR/pr_edit.err"
-    METADATA_AVAILABLE=false REPORTED_CVSS='' REVIEW_TEAM=security \
+    METADATA_AVAILABLE=false REPORTED_CVSS='' REVIEW_TEAM=acme/security \
         REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
         run bash --noprofile --norc -e "$REVIEW_STEP"
     # The step still fails so the labelling failure is not swallowed, but
@@ -91,7 +94,7 @@ run_merge_step() {
     # multi-word needle matches under one and not the other.
     [ "$(log_count 'pr comment')" -eq 1 ]
     [ "$(log_count 'security-review')" -eq 1 ]
-    [ "$(log_count '@security')" -eq 1 ]
+    [ "$(log_count '@acme/security')" -eq 1 ]
 }
 
 # Dependabot opens a PR and labels it within a second, so the workflow runs
@@ -192,6 +195,82 @@ run_merge_step() {
     [ "$(log_count 'unavailable')" -eq 0 ]
 }
 
+# --- mentions (QAO-849) ----------------------------------------------------
+
+# Print the body of the first comment the step posted, unquoted.
+posted_body() {
+    local quoted posted
+    quoted=$(sed -n 's/^gh pr comment [^ ]* --body //p' "$GH_STUB_LOG" | head -1)
+    eval "posted=$quoted"
+    printf '%s' "$posted"
+}
+
+# Route a PR to review with REVIEW_TEAM=$1 and REVIEW_USERS=$2, under `run`
+# so the warnings on stderr land in $output.
+route_with() {
+    METADATA_AVAILABLE=false REPORTED_CVSS='' REVIEW_TEAM=$1 REVIEW_USERS=$2 \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run run_step "$REVIEW_STEP"
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'pr comment')" -eq 1 ]
+}
+
+# The last line of the posted comment, which carries the mentions.
+mention_line() {
+    posted_body | tail -1 | sed -n 's/.* cc //p'
+}
+
+@test "a review team alone is mentioned" {
+    route_with 'acme/security' ''
+    [ "$(mention_line)" = "@acme/security" ]
+}
+
+@test "review users alone are mentioned" {
+    route_with '' 'alice'
+    [ "$(mention_line)" = "@alice" ]
+}
+
+@test "no team and no users mentions nobody" {
+    route_with '' ''
+    ! posted_body | grep -qF ' cc '
+    ! posted_body | grep -qF '@'
+}
+
+@test "teams and users mention each entry once, split on commas and spaces" {
+    # A leading @ is optional, and a repeat in another case is dropped.
+    route_with '@acme/security, acme/web acme/Security' 'alice,@bob  Alice'
+    [ "$(mention_line)" = "@acme/security @acme/web @alice @bob" ]
+}
+
+@test "entries split across lines are mentioned" {
+    route_with $'acme/security\nacme/web' $'alice\n\tbob'
+    [ "$(mention_line)" = "@acme/security @acme/web @alice @bob" ]
+}
+
+# The value goes into a comment body, so only [A-Za-z0-9_-] and the one /
+# of a team slug reach it. Anything else is skipped with a warning rather
+# than failing the step: the review notice matters more than one bad entry.
+@test "an invalid entry is skipped with a warning" {
+    route_with 'security acme/sec/ops -acme/x' 'alice <img> a;b $(id) user/x - @'
+    [ "$(mention_line)" = "@alice" ]
+    [ "$(grep -c '^::warning::Skipping review-team entry' <<<"$output")" -eq 3 ]
+    [ "$(grep -c '^::warning::Skipping review-users entry' <<<"$output")" -eq 6 ]
+    ! posted_body | grep -qE 'img|a;b|[$][(]id|user/x|sec/ops|@security'
+}
+
+# Steps cannot share functions, so build_mentions is written out in both
+# label steps. The two copies drifting would mention different people for
+# the same inputs depending on the verdict.
+@test "the build_mentions copies in label-review and label-pending are identical" {
+    slice() {
+        sed -n '/^build_mentions() {/,/^}/p' "$1"
+    }
+    review_copy=$(slice "$REVIEW_STEP")
+    pending_copy=$(slice "$PENDING_STEP")
+    [ -n "$review_copy" ]
+    [ "$review_copy" = "$pending_copy" ]
+}
+
 # --- review -> pass -------------------------------------------------------
 
 @test "marking pending sheds the review label in the same edit" {
@@ -200,6 +279,72 @@ run_merge_step() {
     [ "$(log_count 'pr edit')" -eq 1 ]
     log_has_call 'pr edit' "$PR_URL" \
         '--add-label auto-merge-pending' '--remove-label sirt-review-required'
+}
+
+# A human-only PR that clears every gate used to get the pending label and
+# nothing else, so nobody knew it was waiting on them (QAO-842).
+@test "a human-only pass posts one ready comment with the mentions, then labels" {
+    MERGE_MODE=human-only REVIEW_TEAM=acme/security REVIEW_USERS='alice bob' \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run_step "$PENDING_STEP"
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    posted_body | grep -qxF '<!-- dependabot-auto-merge:ready-for-review -->'
+    posted_body | tail -1 | grep -qF 'passed every gate'
+    [ "$(mention_line)" = "@acme/security @alice @bob" ]
+    log_has_call 'pr edit' '--add-label auto-merge-pending' '--remove-label sirt-review-required'
+    # The comment comes first, so a failed edit still leaves the notice.
+    [ "$(grep -n 'pr comment' "$GH_STUB_LOG" | cut -d: -f1)" -lt "$(grep -n 'pr edit' "$GH_STUB_LOG" | cut -d: -f1)" ]
+}
+
+@test "a human-only pass with no one to mention still posts the ready comment" {
+    MERGE_MODE=human-only REVIEW_TEAM='' REVIEW_USERS='' \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run_step "$PENDING_STEP"
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    ! posted_body | grep -qF ' cc '
+}
+
+@test "an unattended pass posts no comment" {
+    for mode in unattended ''; do
+        : >"$GH_STUB_LOG"
+        MERGE_MODE=$mode REVIEW_TEAM=acme/security REVIEW_USERS=alice \
+            REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+            run_step "$PENDING_STEP"
+        [ "$(log_count 'pr comment')" -eq 0 ]
+        [ "$(log_count 'issues/6715/comments')" -eq 0 ]
+        [ "$(log_count 'pr edit')" -eq 1 ]
+    done
+}
+
+@test "a repeat human-only pass does not post the ready comment again" {
+    export MERGE_MODE=human-only REVIEW_TEAM=acme/security REVIEW_USERS='' \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending
+    run_step "$PENDING_STEP"
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    jq -n --arg body "$(posted_body)" '[{body: $body}]' >"$GH_STUB_DIR/$COMMENTS_KEY"
+    run_step "$PENDING_STEP"
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    [ "$(log_count 'pr edit')" -eq 2 ]
+}
+
+@test "the ready comment posts when the existing comments cannot be read" {
+    echo "HTTP 502" >"$GH_STUB_DIR/$COMMENTS_KEY.err"
+    MERGE_MODE=human-only REVIEW_TEAM='' REVIEW_USERS=alice \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run run_step "$PENDING_STEP"
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    [ "$(log_count 'pr edit')" -eq 1 ]
+    grep -qF '::warning::Cannot read the comments on PR #6715' <<<"$output"
+}
+
+@test "the ready comment posts even when the edit fails" {
+    echo "GraphQL: Resource not accessible by integration" >"$GH_STUB_DIR/pr_edit.err"
+    MERGE_MODE=human-only REVIEW_TEAM=acme/security REVIEW_USERS='' \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run run_step "$PENDING_STEP"
+    [ "$status" -eq 1 ]
+    [ "$(log_count 'pr comment')" -eq 1 ]
 }
 
 # --- custom label names ---------------------------------------------------

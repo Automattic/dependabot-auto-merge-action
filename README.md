@@ -18,9 +18,9 @@ PRs that fail any gate are labelled `sirt-review-required` (or your custom label
 Each repository picks who merges a PR that clears every gate, with the `merge-mode` input.
 
 - **`unattended`** (the default). The scheduled job merges the PR once it passes the age gate. For simple and internal projects.
-- **`human-only`**. The gates, labels and review comments run as usual, but the scheduled job never merges. A person reviews and merges each PR, with the merge button once checks pass, or with "Enable auto-merge" while they are still running. For high-traffic projects, visible open source, and repositories whose default branch rides a deploy train.
+- **`human-only`**. The gates, labels and review comments run as usual, but the scheduled job never merges. A PR that clears every gate gets the pending label and a comment saying it needs a person to review and merge it. A person merges each PR, with the merge button once checks pass, or with "Enable auto-merge" while they are still running. For high-traffic projects, visible open source, and repositories whose default branch rides a deploy train.
 
-Set `review-team` in either mode. It is the only input that mentions anyone, so without it a PR routed to review gets a label and a comment that reach nobody. In `human-only` mode every PR waits on a person, so it matters more there.
+Set `review-team`, `review-users` or both in either mode. They are the only inputs that mention anyone, so without them a PR routed to review, or a `human-only` PR ready to merge, gets a label and a comment that reach nobody. In `human-only` mode every PR waits on a person, so they matter more there.
 
 Before v1.9 the only way to keep merges human was to drop the `schedule` trigger from the caller. That still works, and the readiness audit reports such a caller as `human-only`, but the input says what it means.
 
@@ -267,7 +267,8 @@ With `--org`, the audit guesses an owning team for each repository: the smallest
 | `fast-track-label` | string | `'security-fast-track'` | Marker label applied when a person enables auto-merge on a PR. Applying it by hand does nothing. |
 | `review-label` | string | `'sirt-review-required'` | Label applied when a PR fails a gate. |
 | `pending-label` | string | `'auto-merge-pending'` | Label applied when a PR passes all gates. In `unattended` mode the scheduled job merges it after the age gate. In `human-only` mode a person reviews and merges it. |
-| `review-team` | string | `''` | GitHub team slug (`org/team`) @-mentioned in review-required comments. Optional, but without it nobody is told a PR needs review. |
+| `review-team` | string | `''` | GitHub team slugs (`org/team`), comma- or space-separated, @-mentioned when a PR needs a person. That is the review-required comment and, in `human-only` mode, the ready-to-merge comment. A leading `@` is optional. Optional, but without it or `review-users` nobody is told. |
+| `review-users` | string | `''` | GitHub usernames, comma- or space-separated, @-mentioned in the same comments as `review-team`. A leading `@` is optional. Set it alone or with `review-team`. From v1.10. |
 | `runner` | string | `''` | Optional. Runner labels for every job, as a JSON array such as `'["self-hosted","secex","gha-runner-2cpu-4gb"]'`. Empty picks `ubuntu-latest` on github.com and a SecEx runner on github.a8c.com. |
 
 ## Secrets
@@ -298,7 +299,7 @@ with:
     review-team: 'my-org/security-team'
 ```
 
-Leave every merge to a person, and tell the owning team about each PR the gates send to review:
+Leave every merge to a person, and tell the owning team about each PR that needs one:
 
 ```yaml
 with:
@@ -306,6 +307,17 @@ with:
     merge-mode: 'human-only'
     review-team: 'my-org/my-team'
 ```
+
+Mention two teams and a person on each PR that needs review:
+
+```yaml
+with:
+    event-name: ${{ github.event_name }}
+    review-team: 'my-org/security-team, my-org/my-team'
+    review-users: 'octocat'
+```
+
+An entry that is not a valid team slug or username, such as a team without its org, is skipped with a warning in the run log. Each team or person is mentioned once.
 
 Use custom label names:
 
