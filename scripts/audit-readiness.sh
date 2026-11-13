@@ -1256,6 +1256,7 @@ assemble() {
                 # comments dropped, so a commented-out example does not count.
                 | {v: input_value($tc; "merge-mode")} as $mmode
                 | {v: input_value($tc; "review-team")} as $rteam
+                | {v: input_value($tc; "review-users")} as $rusers
                 | ($t | test("(^|\\n)\\s*schedule\\s*:")) as $has_schedule
                 # Both the workflow-level and job-level blocks must carry
                 # every permission, so each must appear at least twice. The
@@ -1293,6 +1294,7 @@ assemble() {
                       elif ($has_schedule | not) and ($mmode.v == null) then {mode: "human-only", source: "no schedule trigger"}
                       else {mode: "unattended", source: (if $mmode.v then "input" else "default" end)} end),
                     review_team: ($rteam.v // null),
+                    review_users: ($rusers.v // null),
                     permissions: {
                       complete: ($missing_perms | length == 0),
                       missing: $missing_perms
@@ -1551,12 +1553,14 @@ assemble() {
                         and (egress_allows($n.caller.text; "dependabot-badges.githubapp.com") | not))
                   | {id: "compat_score_unreachable", severity: "medium",
                      detail: "the caller does not list dependabot-badges.githubapp.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so every compatibility score reads as 0 and Gate 3 sends each direct-dependency PR to review"}),
-                # review-team is the only input that mentions a person when
-                # a PR is routed to review. Without it the review label and
-                # comment reach nobody, in either merge mode.
-                (select($caller.present == true and $caller.shape == "recognized" and $caller.review_team == null)
+                # review-team and review-users are the only inputs that
+                # mention a person when a PR needs one. Without either, the
+                # review comment, and the ready comment in human-only mode,
+                # reach nobody. The id keeps its name for existing readers.
+                (select($caller.present == true and $caller.shape == "recognized"
+                        and $caller.review_team == null and $caller.review_users == null)
                   | {id: "review_team_unset", severity: "medium",
-                     detail: "the caller sets no review-team, so a PR routed to review gets a label and a comment that mention nobody"}),
+                     detail: "the caller sets no review-team or review-users, so a PR that needs a person mentions nobody"}),
                 # Colours must stay in sync with the LABELS array in scripts/bootstrap.sh.
                 ([{want: $ft, set: $n.ft, color: "0075ca"},
                   {want: $pend, set: $n.pend, color: "e4e669"},

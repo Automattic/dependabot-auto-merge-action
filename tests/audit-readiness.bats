@@ -947,6 +947,31 @@ with_input() {
     [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
 }
 
+# review-users mentions people as review-team does (QAO-849), so either
+# one clears the risk.
+@test "a caller with review-users alone is not" {
+    repo_set "$(with_input review-users "'alice, bob'")"
+    run_audit
+    [ "$(rec .caller.review_team)" = "null" ]
+    [ "$(rec .caller.review_users)" = "alice, bob" ]
+    [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "a caller with both records both" {
+    repo_set "$(with_input review-team "'acme/security acme/web'") | $(with_input review-users "'@alice'")"
+    run_audit
+    [ "$(rec .caller.review_team)" = "acme/security acme/web" ]
+    [ "$(rec .caller.review_users)" = "@alice" ]
+    [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "the review risk names both inputs" {
+    repo_set
+    run_audit
+    [ "$(rec .caller.review_users)" = "null" ]
+    rec '.risks[] | select(.id == "review_team_unset") | .detail' | grep -qF 'no review-team or review-users'
+}
+
 @test "permissions present in only one block fails" {
     repo_set '.caller.text |= sub("    permissions:\n      pull-requests: write\n      contents: write\n      security-events: read\n      statuses: write\n"; "")'
     run_audit
@@ -1957,5 +1982,16 @@ audit_readme_caller_with() {
     [ "$(rec .checks.caller_workflow.status)" = "pass" ]
     [ "$(rec .caller.merge_mode.mode)" = "human-only" ]
     [ "$(rec .caller.review_team)" = "my-org/my-team" ]
+    [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "the README's teams-and-users example records both" {
+    local example
+    example=$(readme_example_inputs 'Mention two teams and a person')
+    [ "$(wc -l <<<"$example")" -eq 2 ]
+    audit_readme_caller_with "$example"
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [ "$(rec .caller.review_team)" = "my-org/security-team, my-org/my-team" ]
+    [ "$(rec .caller.review_users)" = "octocat" ]
     [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
 }
