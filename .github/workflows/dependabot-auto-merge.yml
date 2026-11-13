@@ -949,8 +949,8 @@ jobs:
                       for kind in review-team review-users; do
                           if [ "$kind" = review-team ]; then
                               value=$REVIEW_TEAM
-                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*'
-                              what='an org/team slug'
+                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)?'
+                              what='an org/team slug or a GitHub username'
                           else
                               value=$REVIEW_USERS
                               pattern='[A-Za-z0-9][A-Za-z0-9_-]*'
@@ -962,6 +962,9 @@ jobs:
                               if ! printf '%s\n' "$entry" | LC_ALL=C grep -qxE "$pattern"; then
                                   echo "::warning::Skipping $kind entry '$entry', which is not $what." >&2
                                   continue
+                              fi
+                              if [ "$kind" = review-team ] && [ "${entry#*/}" = "$entry" ]; then
+                                  echo "::warning::review-team entry '$entry' is a username. It still gets a mention, but it belongs in review-users." >&2
                               fi
                               key=$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')
                               case $seen in
@@ -1089,8 +1092,8 @@ jobs:
                       for kind in review-team review-users; do
                           if [ "$kind" = review-team ]; then
                               value=$REVIEW_TEAM
-                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*'
-                              what='an org/team slug'
+                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)?'
+                              what='an org/team slug or a GitHub username'
                           else
                               value=$REVIEW_USERS
                               pattern='[A-Za-z0-9][A-Za-z0-9_-]*'
@@ -1102,6 +1105,9 @@ jobs:
                               if ! printf '%s\n' "$entry" | LC_ALL=C grep -qxE "$pattern"; then
                                   echo "::warning::Skipping $kind entry '$entry', which is not $what." >&2
                                   continue
+                              fi
+                              if [ "$kind" = review-team ] && [ "${entry#*/}" = "$entry" ]; then
+                                  echo "::warning::review-team entry '$entry' is a username. It still gets a mention, but it belongs in review-users." >&2
                               fi
                               key=$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')
                               case $seen in

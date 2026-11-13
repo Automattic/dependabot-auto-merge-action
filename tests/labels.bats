@@ -251,11 +251,21 @@ mention_line() {
 # of a team slug reach it. Anything else is skipped with a warning rather
 # than failing the step: the review notice matters more than one bad entry.
 @test "an invalid entry is skipped with a warning" {
-    route_with 'security acme/sec/ops -acme/x' 'alice <img> a;b $(id) user/x - @'
+    route_with 'acme/sec/ops -acme/x a;b' 'alice <img> a;b $(id) user/x - @'
     [ "$(mention_line)" = "@alice" ]
     [ "$(grep -c '^::warning::Skipping review-team entry' <<<"$output")" -eq 3 ]
     [ "$(grep -c '^::warning::Skipping review-users entry' <<<"$output")" -eq 6 ]
-    ! posted_body | grep -qE 'img|a;b|[$][(]id|user/x|sec/ops|@security'
+    ! posted_body | grep -qE 'img|a;b|[$][(]id|user/x|sec/ops'
+}
+
+# Before review-users existed, the only way to mention a person was a bare
+# username in review-team, and the five github.a8c.com callers that set it
+# on 12 Nov all do that. It keeps its mention, with a warning that points
+# at review-users.
+@test "a username in review-team still gets a mention, with a warning" {
+    route_with 'lance' ''
+    [ "$(mention_line)" = "@lance" ]
+    grep -q "^::warning::review-team entry 'lance' is a username" <<<"$output"
 }
 
 # Steps cannot share functions, so build_mentions is written out in both
