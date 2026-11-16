@@ -18,9 +18,9 @@ PRs that fail any gate are labelled `sirt-review-required` (or your custom label
 Each repository picks who merges a PR that clears every gate, with the `merge-mode` input.
 
 - **`unattended`** (the default). The scheduled job merges the PR once it passes the age gate. For simple and internal projects.
-- **`human-only`**. The gates, labels and review comments run as usual, but the scheduled job never merges. A person reviews and merges each PR, with the merge button once checks pass, or with "Enable auto-merge" while they are still running. For high-traffic projects, visible open source, and repositories whose default branch rides a deploy train.
+- **`human-only`**. The gates, labels and review comments run as usual, but the scheduled job never merges. A PR that clears every gate gets the pending label and a comment saying it needs a person to review and merge it. A person merges each PR, with the merge button once checks pass, or with "Enable auto-merge" while they are still running. For high-traffic projects, visible open source, and repositories whose default branch rides a deploy train.
 
-Set `review-team` in either mode. It is the only input that mentions anyone, so without it a PR routed to review gets a label and a comment that reach nobody. In `human-only` mode every PR waits on a person, so it matters more there.
+Set `review-team`, `review-users` or both in either mode. They are the only inputs that mention anyone, so without them a PR routed to review, or a `human-only` PR ready to merge, gets a label and a comment that reach nobody. In `human-only` mode every PR waits on a person, so they matter more there.
 
 Before v1.9 the only way to keep merges human was to drop the `schedule` trigger from the caller. That still works, and the readiness audit reports such a caller as `human-only`, but the input says what it means.
 
@@ -179,7 +179,7 @@ The workflow needs three labels to exist in your repo. Create them once:
 
 ```bash
 gh label create "security-fast-track" --color "0075ca" --description "Marks a PR where a person enabled auto-merge, bypassing the gates"
-gh label create "auto-merge-pending"  --color "e4e669" --description "Passed all gates; awaiting age gate"
+gh label create "auto-merge-pending"  --color "e4e669" --description "Passed all gates; ready to merge after the age gate"
 gh label create "sirt-review-required" --color "d93f0b" --description "Requires human security review"
 ```
 
@@ -237,7 +237,7 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 8. Classic branch protection does not restrict who can push to the default branch, or allows the GitHub Actions app when it does.
 9. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
 
-It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, and a caller with no `review-team`.
+It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, and a caller with neither `review-team` nor `review-users`.
 
 Each adopted repository's merge mode is in its record, and in the `table`, `csv` and `summary` views. A caller with no `schedule` trigger and no `merge-mode` counts as `human-only`. For a `human-only` repository, the checks that only the scheduled merge needs (checks 1, 2, 7 and 8) report `na` rather than `fail`, keeping their detail, and the approval and restricted-update risks are dropped, since a person merges each PR.
 
@@ -266,8 +266,9 @@ With `--org`, the audit guesses an owning team for each repository: the smallest
 | `merge-mode` | string | `'unattended'` | `unattended` or `human-only`. See [Merge modes](#merge-modes). Any other value fails preflight. From v1.9. |
 | `fast-track-label` | string | `'security-fast-track'` | Marker label applied when a person enables auto-merge on a PR. Applying it by hand does nothing. |
 | `review-label` | string | `'sirt-review-required'` | Label applied when a PR fails a gate. |
-| `pending-label` | string | `'auto-merge-pending'` | Label applied when a PR passes all gates and is waiting for the age gate. |
-| `review-team` | string | `''` | GitHub team slug (`org/team`) @-mentioned in review-required comments. Optional, but without it nobody is told a PR needs review. |
+| `pending-label` | string | `'auto-merge-pending'` | Label applied when a PR passes all gates. In `unattended` mode the scheduled job merges it after the age gate. In `human-only` mode a person reviews and merges it. |
+| `review-team` | string | `''` | GitHub team slugs (`org/team`), comma- or space-separated, @-mentioned when a PR needs a person. That is the review-required comment and, in `human-only` mode, the ready-to-merge comment. A leading `@` is optional. A bare username still gets a mention, with a warning, since callers before v1.10 had no other way to name a person. Optional, but without it or `review-users` nobody is told. |
+| `review-users` | string | `''` | GitHub usernames, comma- or space-separated, @-mentioned in the same comments as `review-team`. A leading `@` is optional. Set it alone or with `review-team`. From v1.10. |
 | `runner` | string | `''` | Optional. Runner labels for every job, as a JSON array such as `'["self-hosted","secex","gha-runner-2cpu-4gb"]'`. Empty picks `ubuntu-latest` on github.com and a SecEx runner on github.a8c.com. |
 
 ## Secrets
@@ -298,7 +299,7 @@ with:
     review-team: 'my-org/security-team'
 ```
 
-Leave every merge to a person, and tell the owning team about each PR the gates send to review:
+Leave every merge to a person, and tell the owning team about each PR that needs one:
 
 ```yaml
 with:
@@ -306,6 +307,17 @@ with:
     merge-mode: 'human-only'
     review-team: 'my-org/my-team'
 ```
+
+Mention two teams and a person on each PR that needs review:
+
+```yaml
+with:
+    event-name: ${{ github.event_name }}
+    review-team: 'my-org/security-team, my-org/my-team'
+    review-users: 'octocat'
+```
+
+An entry that is not a valid team slug or username, such as a team without its org, is skipped with a warning in the run log. Each team or person is mentioned once.
 
 Use custom label names:
 

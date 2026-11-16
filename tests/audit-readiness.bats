@@ -947,6 +947,31 @@ with_input() {
     [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
 }
 
+# review-users mentions people as review-team does (QAO-849), so either
+# one clears the risk.
+@test "a caller with review-users alone is not" {
+    repo_set "$(with_input review-users "'alice, bob'")"
+    run_audit
+    [ "$(rec .caller.review_team)" = "null" ]
+    [ "$(rec .caller.review_users)" = "alice, bob" ]
+    [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "a caller with both records both" {
+    repo_set "$(with_input review-team "'acme/security acme/web'") | $(with_input review-users "'@alice'")"
+    run_audit
+    [ "$(rec .caller.review_team)" = "acme/security acme/web" ]
+    [ "$(rec .caller.review_users)" = "@alice" ]
+    [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "the review risk names both inputs" {
+    repo_set
+    run_audit
+    [ "$(rec .caller.review_users)" = "null" ]
+    rec '.risks[] | select(.id == "review_team_unset") | .detail' | grep -qF 'no review-team or review-users'
+}
+
 @test "permissions present in only one block fails" {
     repo_set '.caller.text |= sub("    permissions:\n      pull-requests: write\n      contents: write\n      security-events: read\n      statuses: write\n"; "")'
     run_audit
@@ -1923,23 +1948,50 @@ api_calls_without_host() {
     [ "$status" -ne 0 ] || [ "$(wc -l <"$OUT/repos.jsonl" | tr -d ' ')" -eq 0 ]
 }
 
-# The README's human-only example is what people copy to opt out, so the
-# audit has to read it as written: human-only, and routed to a team.
-@test "the README's human-only example reads as human-only with a review team" {
-    local readme_caller example
+# Print the inputs, other than event-name, of the README example whose
+# lead-in line starts with $1, reading its yaml block only.
+readme_example_inputs() {
+    awk -v lead="$1" '
+        index($0, lead) == 1 { on = 1 }
+        on && /^```/ { if (inblock) exit; inblock = 1; next }
+        inblock && /^    [a-z-]+:/ && !/^    event-name:/ { print }
+    ' "$REPO_ROOT/README.md"
+}
+
+# Audit the README caller with the inputs in $1 spliced into its with:
+# block, at the caller's indentation. ENVIRON, since BSD awk refuses a
+# newline in -v.
+audit_readme_caller_with() {
+    local readme_caller
     readme_caller=$(awk '/^# \.github\/workflows\/dependabot-auto-merge\.yml$/{on=1} on&&/^```$/{exit} on' "$REPO_ROOT/README.md" \
         | sed 's/@<sha>/@8143c95d871e96dc12cb448aa1dde9c2abae694e/')
-    example=$(awk '/^Leave every merge to a person/{on=1} on&&/^    merge-mode:|^    review-team:/{print}' "$REPO_ROOT/README.md")
-    [ "$(wc -l <<<"$example")" -eq 2 ]
-    # Splice the example's inputs into the caller's with: block, at the
-    # caller's indentation. ENVIRON, since BSD awk refuses a newline in -v.
-    readme_caller=$(EX="$example" awk '{print} /^            event-name: /{n=split(ENVIRON["EX"], l, "\n"); for (i=1;i<=n;i++) {sub(/^ +/, "", l[i]); print "            " l[i]}}' <<<"$readme_caller")
+    readme_caller=$(EX="$1" awk '{print} /^            event-name: /{n=split(ENVIRON["EX"], l, "\n"); for (i=1;i<=n;i++) {sub(/^ +/, "", l[i]); print "            " l[i]}}' <<<"$readme_caller")
     repo_set ".caller.text = $(jq -n --arg t "$readme_caller" '$t')"
     secrets_fixture ""
     org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
     run_audit
+}
+
+# The README's human-only example is what people copy to opt out, so the
+# audit has to read it as written: human-only, and routed to a team.
+@test "the README's human-only example reads as human-only with a review team" {
+    local example
+    example=$(readme_example_inputs 'Leave every merge to a person')
+    [ "$(wc -l <<<"$example")" -eq 2 ]
+    audit_readme_caller_with "$example"
     [ "$(rec .checks.caller_workflow.status)" = "pass" ]
     [ "$(rec .caller.merge_mode.mode)" = "human-only" ]
     [ "$(rec .caller.review_team)" = "my-org/my-team" ]
+    [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "the README's teams-and-users example records both" {
+    local example
+    example=$(readme_example_inputs 'Mention two teams and a person')
+    [ "$(wc -l <<<"$example")" -eq 2 ]
+    audit_readme_caller_with "$example"
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [ "$(rec .caller.review_team)" = "my-org/security-team, my-org/my-team" ]
+    [ "$(rec .caller.review_users)" = "octocat" ]
     [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
 }
