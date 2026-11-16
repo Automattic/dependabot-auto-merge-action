@@ -180,6 +180,18 @@ run_merge_step() {
     [ "$(log_count '80%')" -eq 1 ]
 }
 
+@test "a Gate 3 reason replaces the score text" {
+    METADATA_AVAILABLE=true GATE2_PASS=true GATE3_AVAILABLE=false \
+        GATE3_REASON='the PR also changes direct dependencies in package.json (mocha ^10.8.2 → ^12.0.3), which have no compatibility score' \
+        COMPAT_SCORE='' COMPAT_DEPENDENCY='' COMPAT_THRESHOLD=80 \
+        REVIEW_TEAM='' REVIEW_LABEL=sirt-review-required \
+        PENDING_LABEL=auto-merge-pending \
+        run_step "$REVIEW_STEP"
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    [ "$(log_count 'mocha')" -eq 1 ]
+    [ "$(log_count 'unavailable')" -eq 0 ]
+}
+
 # --- review -> pass -------------------------------------------------------
 
 @test "marking pending sheds the review label in the same edit" {

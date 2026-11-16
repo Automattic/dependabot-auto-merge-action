@@ -27,23 +27,55 @@ setup_file() {
 setup() {
     export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github-output"
     : >"$GITHUB_OUTPUT"
+    export GH_STUB_DIR="$BATS_TEST_TMPDIR/stub"
+    export GH_STUB_LOG="$BATS_TEST_TMPDIR/gh.log"
+    mkdir -p "$GH_STUB_DIR"
+    : >"$GH_STUB_LOG"
+    PATH="$BATS_TEST_DIRNAME/stubs:$PATH"
+    export GITHUB_REPOSITORY=acme/widgets
+    export PR_NUMBER=6715
+}
+
+FILES_KEY="GET_repos_acme_widgets_pulls_6715_files_per_page_100"
+
+# Serve $1 as the PR's changed files, as `gh api --paginate` prints them.
+files() {
+    printf '%s' "$1" >"$GH_STUB_DIR/$FILES_KEY"
+}
+
+# One entry of the pull request files API: $1 = filename, $2 = patch. With
+# no patch the entry has none, as GitHub sends a diff too large to show.
+file() {
+    if [ $# -gt 1 ]; then
+        jq -nc --arg f "$1" --arg p "$2" '{filename: $f, status: "modified", patch: $p}'
+    else
+        jq -nc --arg f "$1" '{filename: $f, status: "modified"}'
+    fi
 }
 
 # Run the step with $1 as dependency-type, $2 as updated-dependencies-json
 # and $3 as the threshold (default 80). The flags match what the step's
-# `shell: bash` expands to in Actions.
+# `shell: bash` expands to in Actions. A test that serves no files gets a PR
+# that changes no manifest, so the score tests see only the scores.
 gate3() {
+    [ -f "$GH_STUB_DIR/$FILES_KEY" ] || [ -f "$GH_STUB_DIR/$FILES_KEY.err" ] || files '[]'
     DEPENDENCY_TYPE="$1" UPDATED_DEPENDENCIES="$2" THRESHOLD="${3:-80}" \
         bash --noprofile --norc -e -o pipefail "$STEP"
 }
 
 # --- which PRs the gate applies to ------------------------------------------
 
-@test "an indirect-only PR passes without a compatibility score" {
+@test "an indirect-only PR that changes only the lockfile passes without a score" {
     # fetch-metadata cannot score transitive dependencies. The age gate is
     # their timing safeguard.
-    gate3 indirect "$(dependencies "$(dependency dependencyType=indirect compatScore:=0)")"
+    files "[$(file package-lock.json '@@ -1,3 +1,3 @@
+     "node_modules/minimist": {
+-      "version": "1.2.5",
++      "version": "1.2.8",')]"
+    gate3 indirect "$(dependencies "$(dependency dependencyName=minimist dependencyType=indirect compatScore:=0)")"
     [ "$(out pass)" = "true" ]
+    [ -z "$(out reason)" ]
+    log_has_call 'gh api' --paginate repos/acme/widgets/pulls/6715/files per_page=100
 }
 
 @test "direct dependencies get the check" {
@@ -63,6 +95,170 @@ gate3() {
         [ "$(out pass)" = "false" ]
         [ "$(out available)" = "false" ]
     done
+}
+
+# --- direct changes fetch-metadata did not list -----------------------------
+
+# baymax#128: to fix serialize-javascript (indirect, through mocha),
+# Dependabot also raised mocha a major and hubot-redis-brain a minor in
+# package.json. fetch-metadata listed serialize-javascript only, as indirect,
+# so the gate skipped and the PR went pending. The files fixture is the real
+# API response, trimmed to the fields the step reads. GitHub sent no patch
+# for the lockfile there either.
+@test "baymax#128: unlisted direct changes in package.json route to review" {
+    files "$(cat "$BATS_TEST_DIRNAME/Fixtures/gate3/baymax-128-files.json")"
+    gate3 indirect "$(dependencies "$(dependency dependencyName=serialize-javascript \
+        dependencyType=indirect prevVersion=6.0.2 newVersion=7.0.5 compatScore:=0)")"
+    [ "$(out pass)" = "false" ]
+    [ "$(out available)" = "false" ]
+    reason=$(out reason)
+    [[ $reason == *"package.json (hubot-redis-brain ^1.0.0 → ^1.1.6, mocha ^10.8.2 → ^12.0.3)"* ]]
+    [[ $reason == *"no compatibility score"* ]]
+    [[ $reason != *serialize-javascript* ]]
+}
+
+@test "a direct PR also fails closed on an unlisted direct change" {
+    files "[$(file package.json '@@ -5,8 +5,8 @@
+   "dependencies": {
+-    "lodash": "4.17.20",
++    "lodash": "4.17.21",
+-    "minimist": "1.2.5"
++    "minimist": "1.2.8"
+   },')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *"minimist 1.2.5 → 1.2.8"* ]]
+    [[ $(out reason) != *lodash* ]]
+}
+
+@test "a listed direct change passes on its score" {
+    files "[$(file package.json '@@ -5,7 +5,7 @@
+   "dependencies": {
+-    "lodash": "4.17.20",
++    "lodash": "4.17.21",
+   },')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "true" ]
+    [ -z "$(out reason)" ]
+}
+
+@test "composer.json in a subdirectory is read too" {
+    files "[$(file plugins/foo/composer.json '@@ -3,6 +3,6 @@
+     "require": {
+         "php": ">=8.1",
+-        "guzzlehttp/guzzle": "^6.5",
++        "guzzlehttp/guzzle": "^7.8",
+         "monolog/monolog": "^2.0"')]"
+    gate3 indirect "$(dependencies "$(dependency dependencyName=guzzlehttp/psr7 \
+        dependencyType=indirect packageEcosystem=composer compatScore:=0)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *"plugins/foo/composer.json (guzzlehttp/guzzle ^6.5 → ^7.8)"* ]]
+}
+
+@test "a hunk without a block header still counts dependency entries" {
+    # Hunks carry three lines of context, so a change deep in a long
+    # dependencies block shows no header. baymax#128 is this case.
+    files "[$(file package.json '@@ -20,3 +20,3 @@
+     "a": "^1.0.0",
+-    "b": "^1.0.0",
++    "b": "^2.0.0",')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *"b ^1.0.0 → ^2.0.0"* ]]
+}
+
+@test "added and removed dependencies count as changes" {
+    files "[$(file package.json '@@ -5,3 +5,3 @@
+   "dependencies": {
+-    "left-pad": "^1.0.0",
++    "right-pad": "^1.0.0",')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *"left-pad ^1.0.0 removed"* ]]
+    [[ $(out reason) == *"right-pad added at ^1.0.0"* ]]
+}
+
+@test "a nested override counts as a dependency change" {
+    files "[$(file package.json '@@ -9,5 +9,5 @@
+   "overrides": {
+     "mocha": {
+-      "minimist": "1.2.5"
++      "minimist": "1.2.8"
+     }')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *"minimist 1.2.5 → 1.2.8"* ]]
+}
+
+@test "the package version and scripts are not dependency changes" {
+    # A version bump outside any visible block is package metadata, and a
+    # line under a visible scripts header is a command, not a dependency.
+    files "[$(file package.json '@@ -1,4 +1,4 @@
+ {
+   "name": "widgets",
+-  "version": "1.0.0",
++  "version": "1.0.1",
+@@ -8,4 +8,4 @@
+   "scripts": {
+-    "test": "mocha",
++    "test": "mocha --exit",
+   },')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "true" ]
+    [ -z "$(out reason)" ]
+}
+
+@test "an indirect PR that changes a manifest fails closed even when nothing is named" {
+    # The patch reading found no dependency in the change, but an
+    # indirect-only PR has no reason to touch the manifest, so a miss in the
+    # reading must not reopen the shortcut.
+    files "[$(file package.json '@@ -1,3 +1,3 @@
+-  "version": "1.0.0",
++  "version": "1.0.1",')]"
+    gate3 indirect "$(dependencies "$(dependency dependencyType=indirect compatScore:=0)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *"changes package.json, but fetch-metadata lists only indirect"* ]]
+}
+
+@test "a manifest with no patch fails closed" {
+    # GitHub omits the patch for a diff too large to show.
+    files "[$(file package-lock.json),$(file package.json)]"
+    gate3 indirect "$(dependencies "$(dependency dependencyType=indirect compatScore:=0)")"
+    [ "$(out pass)" = "false" ]
+    [ "$(out available)" = "false" ]
+    [[ $(out reason) == *"GitHub sent no diff for package.json"* ]]
+    [[ $(out reason) != *package-lock.json* ]]
+}
+
+@test "a failed files lookup fails closed" {
+    echo "HTTP 502: Bad Gateway" >"$GH_STUB_DIR/$FILES_KEY.err"
+    run gate3 indirect "$(dependencies "$(dependency dependencyType=indirect compatScore:=0)")"
+    [ "$status" -eq 0 ]
+    [ "$(out pass)" = "false" ]
+    [ "$(out available)" = "false" ]
+    [[ $(out reason) == *"changed files in the PR could not be read"* ]]
+}
+
+@test "an unreadable files response fails closed" {
+    for body in 'not json' '{"message": "Not Found"}'; do
+        : >"$GITHUB_OUTPUT"
+        files "$body"
+        run gate3 indirect "$(dependencies "$(dependency dependencyType=indirect compatScore:=0)")"
+        [ "$status" -eq 0 ]
+        [ "$(out pass)" = "false" ]
+        [[ $(out reason) == *"could not be read"* ]]
+    done
+}
+
+@test "every page of files is read" {
+    # --paginate prints one array per page, back to back.
+    files "[$(file README.md '@@ -1 +1 @@')][$(file package.json '@@ -5,3 +5,3 @@
+   "dependencies": {
+-    "minimist": "1.2.5",
++    "minimist": "1.2.8",')]"
+    gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
+    [ "$(out pass)" = "false" ]
+    [[ $(out reason) == *minimist* ]]
 }
 
 # --- the threshold ----------------------------------------------------------
@@ -169,5 +365,15 @@ gate3() {
     env=$(extract_key label-review env)
     grep -qF 'steps.gate3.outputs.score' <<<"$env"
     grep -qF 'steps.gate3.outputs.available' <<<"$env"
+    grep -qF 'GATE3_REASON: ${{ steps.gate3.outputs.reason }}' <<<"$env"
     [ "$(grep -cF 'steps.meta.outputs.compatibility-score' <<<"$env")" -eq 0 ]
+}
+
+@test "Gate 3 reads the PR files with GITHUB_TOKEN" {
+    # The App token is minted for the alerts lookup only. wiring.bats counts
+    # its uses.
+    env=$(extract_key gate3 env)
+    grep -qxF 'GH_TOKEN: ${{ github.token }}' <<<"$env"
+    grep -qxF 'GH_ENTERPRISE_TOKEN: ${{ github.token }}' <<<"$env"
+    grep -qxF 'PR_NUMBER: ${{ github.event.pull_request.number }}' <<<"$env"
 }
