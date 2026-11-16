@@ -31,6 +31,17 @@ setup_file() {
     grep -q 'GATE1_PASS' "$STEP"
     grep -q 'dependabot/alerts' "$STEP"
     grep -q 'GHSA_ID' "$STEP"
+    # The steps downstream, for the end-to-end tests that follow an alerts
+    # response through to the label.
+    export CVSS_STEP="$BATS_FILE_TMPDIR/cvss.sh"
+    export GATE2_STEP="$BATS_FILE_TMPDIR/gate2.sh"
+    export REVIEW_STEP="$BATS_FILE_TMPDIR/label-review.sh"
+    extract_run cvss >"$CVSS_STEP"
+    extract_run gate2 >"$GATE2_STEP"
+    extract_run label-review >"$REVIEW_STEP"
+    grep -q 'GATE1_FALLBACK_CVSS' "$CVSS_STEP"
+    grep -q 'THRESHOLD' "$GATE2_STEP"
+    grep -q 'pr comment' "$REVIEW_STEP"
 }
 
 setup() {
@@ -104,6 +115,40 @@ EOF
 fallback() {
     GATE1_PASS="$1" UPDATED_DEPENDENCIES="$2" GHSA_ID="${3:-}" \
         bash --noprofile --norc -e -o pipefail "$STEP"
+}
+
+# Run the fallback's outputs through the cvss, gate2 and label-review steps
+# as Actions would for a PR whose metadata named no advisory, with a 7.0
+# threshold. Each step reads only what the one before it wrote, and a step
+# whose `if:` would skip it is skipped here too. The routing comment and
+# label edit, if any, land in $GH_STUB_LOG.
+downstream() {
+    local cvss_out="$BATS_TEST_TMPDIR/cvss-output"
+    local gate2_out="$BATS_TEST_TMPDIR/gate2-output"
+    local fallback_cvss fallback_ghsa available
+    fallback_cvss=$(out cvss)
+    fallback_ghsa=$(out ghsa)
+    : >"$cvss_out"
+    : >"$gate2_out"
+    GITHUB_OUTPUT="$cvss_out" GATE1_CVSS='' GATE1_FALLBACK_CVSS="$fallback_cvss" \
+        bash --noprofile --norc -e -o pipefail "$CVSS_STEP"
+    available=$(GITHUB_OUTPUT="$cvss_out" out available)
+    if [ "$available" = "true" ]; then
+        GITHUB_OUTPUT="$gate2_out" THRESHOLD=7.0 \
+            CVSS="$(GITHUB_OUTPUT="$cvss_out" out value)" \
+            bash --noprofile --norc -e "$GATE2_STEP"
+    fi
+    if [ "$available" = "false" ] ||
+        [ "$(GITHUB_OUTPUT="$gate2_out" out pass)" = "false" ]; then
+        METADATA_AVAILABLE="$available" \
+            GATE2_PASS="$(GITHUB_OUTPUT="$gate2_out" out pass)" \
+            CVSS="$(GITHUB_OUTPUT="$cvss_out" out value)" \
+            REPORTED_CVSS="$(GITHUB_OUTPUT="$cvss_out" out reported)" \
+            FALLBACK_GHSA="$fallback_ghsa" THRESHOLD=7.0 REVIEW_TEAM='' \
+            PR_NUMBER=40 PR_URL=https://github.com/acme/widgets/pull/40 \
+            REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+            bash --noprofile --norc -e "$REVIEW_STEP"
+    fi
 }
 
 # Assert the step found no applicable alert.
@@ -354,15 +399,18 @@ no_match() {
 
 # --- score selection and malformed input ------------------------------------
 
-@test "an alert scored zero or null still passes with that zero" {
-    # The resolver classifies the recovered 0 as unusable and fails closed.
-    # A zero recovered from the API must never fail open through Gate 2.
-    for score in 0 null; do
+@test "an alert with no usable score passes with an empty score" {
+    # The resolver reads the empty score as unavailable and fails closed. A
+    # zero recovered from the API must never fail open through Gate 2. The
+    # range matches the resolver's is_unusable, so a score above 10 counts
+    # as no score too.
+    for score in 0 0.0 null '"7.5"' 10.1; do
         : >"$GITHUB_OUTPUT"
         alerts_fixture "$(alert score:="$score")"
         fallback true "$LODASH" GHSA-aaaa-bbbb-cccc
         [ "$(out pass)" = "true" ]
-        [ "$(out cvss)" = "0" ]
+        [ "$(out cvss)" = "" ]
+        [ "$(out ghsa)" = "GHSA-aaaa-bbbb-cccc" ]
     done
 }
 
@@ -378,15 +426,82 @@ no_match() {
     [ "$(out cvss)" = "9.1" ]
 }
 
-@test "no advisory: the highest-scored alert wins over an unscored one" {
-    # No advisory is known, so the filter stays open and the best score among
-    # the applicable alerts is the only evidence available.
+@test "no advisory: an unscored advisory fails closed beside a scored one" {
+    # No advisory is known, so every applicable alert is evidence about this
+    # PR. One of them has no score, so its severity is unknown, and the 9.1
+    # beside it says nothing about it.
     alerts_fixture \
         "$(alert score:=0)" \
         "$(alert ghsa=GHSA-gggg-hhhh-iiii score:=9.1)"
     fallback false "$LODASH"
     [ "$(out pass)" = "true" ]
-    [ "$(out cvss)" = "9.1" ]
+    [ "$(out cvss)" = "" ]
+    [ "$(out ghsa)" = "GHSA-aaaa-bbbb-cccc" ]
+}
+
+@test "grouped: the lowest-scored advisory sets the score" {
+    # One PR fixing a 7.5 and a 5.9 has to clear Gate 2 on both. Taking the
+    # highest let the 5.9 through on a 7.0 threshold.
+    alerts_fixture \
+        "$(alert score:=7.5)" \
+        "$(alert name=minimist ghsa=GHSA-mmmm-nnnn-oooo score:=5.9 patched=1.2.6)"
+    run fallback false "$(dependencies \
+        "$(dependency)" \
+        "$(dependency dependencyName=minimist newVersion=1.2.6)")"
+    [ "$status" -eq 0 ]
+    [ "$(out pass)" = "true" ]
+    [ "$(out cvss)" = "5.9" ]
+    [ "$(out ghsa)" = "GHSA-mmmm-nnnn-oooo" ]
+    grep -qF 'GHSA-aaaa-bbbb-cccc (CVSS 7.5) on lodash' <<<"$output"
+    grep -qF 'GHSA-mmmm-nnnn-oooo (CVSS 5.9) on minimist' <<<"$output"
+}
+
+@test "grouped: a scored and an unscored advisory fail closed" {
+    alerts_fixture \
+        "$(alert score:=9.8)" \
+        "$(alert name=minimist ghsa=GHSA-mmmm-nnnn-oooo score:=null patched=1.2.6)"
+    run fallback false "$(dependencies \
+        "$(dependency)" \
+        "$(dependency dependencyName=minimist newVersion=1.2.6)")"
+    [ "$status" -eq 0 ]
+    [ "$(out pass)" = "true" ]
+    [ "$(out cvss)" = "" ]
+    [ "$(out ghsa)" = "GHSA-mmmm-nnnn-oooo" ]
+    grep -qF 'GHSA-mmmm-nnnn-oooo (CVSS unavailable) on minimist' <<<"$output"
+}
+
+@test "grouped: one advisory matched through two dependencies counts once" {
+    # The same advisory open against two manifests, each updated by its own
+    # dependency entry, is one advisory with one score.
+    alerts_fixture \
+        "$(alert score:=8.2)" \
+        "$(alert manifest=packages/api/package-lock.json score:=8.2)"
+    run fallback false "$(dependencies \
+        "$(dependency)" \
+        "$(dependency directory=/packages/api)")"
+    [ "$status" -eq 0 ]
+    [ "$(out cvss)" = "8.2" ]
+    [ "$(out ghsa)" = "GHSA-aaaa-bbbb-cccc" ]
+    [ "$(grep -cF 'GHSA-aaaa-bbbb-cccc (CVSS 8.2)' <<<"$output")" -eq 1 ]
+}
+
+@test "replay: p2-wpcom#40 gates on its 5.9 advisory, not its 7.5 one" {
+    # The alerts are the two this PR fixed on github.a8c.com, trimmed to the
+    # fields the step reads. Both were fixed when the fixture was taken, so
+    # its state is set to open, as the alerts were when the PR ran. The
+    # dependencies are the PR's updated-dependencies trailer.
+    cp "$BATS_TEST_DIRNAME/Fixtures/alerts/p2-wpcom-40.json" "$GH_STUB_DIR/$ALERTS_KEY"
+    run fallback false "$(dependencies \
+        "$(dependency dependencyName=follow-redirects dependencyType=indirect \
+            prevVersion=1.16.1 newVersion=1.16.2)" \
+        "$(dependency dependencyName=zod dependencyType=indirect \
+            prevVersion=4.6.5 newVersion=4.6.7)")"
+    [ "$status" -eq 0 ]
+    [ "$(out pass)" = "true" ]
+    [ "$(out cvss)" = "5.9" ]
+    [ "$(out ghsa)" = "GHSA-mrwp-f3q8-3g9p" ]
+    grep -qF 'GHSA-mrhx-c7xc-m3w5 (CVSS 7.5) on zod' <<<"$output"
+    grep -qF 'GHSA-mrwp-f3q8-3g9p (CVSS 5.9) on follow-redirects' <<<"$output"
 }
 
 @test "a malformed API response degrades to no-match on both paths" {
@@ -409,4 +524,30 @@ no_match() {
         no_match
         grep -qF '::warning::' <<<"$output"
     done
+}
+
+# --- end to end: from the alerts response to the label ----------------------
+
+@test "end to end: p2-wpcom#40 is routed to review on its 5.9 advisory" {
+    cp "$BATS_TEST_DIRNAME/Fixtures/alerts/p2-wpcom-40.json" "$GH_STUB_DIR/$ALERTS_KEY"
+    fallback false "$(dependencies \
+        "$(dependency dependencyName=follow-redirects dependencyType=indirect \
+            prevVersion=1.16.1 newVersion=1.16.2)" \
+        "$(dependency dependencyName=zod dependencyType=indirect \
+            prevVersion=4.6.5 newVersion=4.6.7)")"
+    downstream
+    log_has_call 'pr edit' '--add-label sirt-review-required' '--remove-label auto-merge-pending'
+    log_has_call 'pr comment' 'GHSA-mrwp-f3q8-3g9p'
+}
+
+@test "end to end: an unscored advisory beside a scored one is routed to review" {
+    alerts_fixture \
+        "$(alert score:=9.8)" \
+        "$(alert name=minimist ghsa=GHSA-mmmm-nnnn-oooo score:=null patched=1.2.6)"
+    fallback false "$(dependencies \
+        "$(dependency)" \
+        "$(dependency dependencyName=minimist newVersion=1.2.6)")"
+    downstream
+    log_has_call 'pr edit' '--add-label sirt-review-required' '--remove-label auto-merge-pending'
+    log_has_call 'pr comment' 'unavailable'
 }

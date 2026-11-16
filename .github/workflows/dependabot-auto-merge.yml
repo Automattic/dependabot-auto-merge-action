@@ -510,8 +510,13 @@ jobs:
                   #
                   # $ghsa is empty when PR metadata named no advisory, and any
                   # applicable alert is the only evidence there is. When it
-                  # named one, $ghsa pins the match to that advisory, leaving
-                  # `sort_by` to pick its best-scored record.
+                  # named one, $ghsa pins the match to that advisory.
+                  #
+                  # Alerts are grouped by advisory, since one advisory can be
+                  # open against several manifests and some of those records
+                  # can lack a score. Each advisory takes its best usable
+                  # score. A usable score is a number above 0 and at most 10,
+                  # the same range the resolver's is_unusable accepts.
                   #
                   # Split API call and jq into separate stages so each failure
                   # mode surfaces as a named warning rather than a silent exit-1.
@@ -566,13 +571,17 @@ jobs:
                            else . end
                            | [.[][] | select(.security_advisory.ghsa_id != null)
                               | select($ghsa == "" or .security_advisory.ghsa_id == $ghsa)] as $open
-                           | {named: ([$open[] | .dependency.package.name as $n
-                                       | select(any($deps[]; .dependencyName == $n))] | length),
-                              best: ([$open[] | select(. as $alert | any($deps[]; . as $dep | $alert | applies($dep)))]
-                                     | sort_by(-(.security_advisory.cvss.score // 0)) | first
-                                     | if . == null then null
-                                       else {ghsa: .security_advisory.ghsa_id,
-                                             cvss: (.security_advisory.cvss.score // 0)} end)}' 2>&1) || {
+                           | def usable: type == "number" and . > 0 and . <= 10;
+                           {named: ([$open[] | .dependency.package.name as $n
+                                     | select(any($deps[]; .dependencyName == $n))] | length),
+                            matched: ([$open[] | select(. as $alert | any($deps[]; . as $dep | $alert | applies($dep)))]
+                                      | group_by(.security_advisory.ghsa_id)
+                                      | map({ghsa: .[0].security_advisory.ghsa_id,
+                                             packages: (map(.dependency.package.name) | unique | join(", ")),
+                                             cvss: (map(.security_advisory.cvss.score | select(usable)) | max)}))}
+                           | .gate = (if .matched == [] then null
+                                      else first(.matched[] | select(.cvss == null)) // (.matched | min_by(.cvss))
+                                      end)' 2>&1) || {
                           echo "::warning::Gate 1 fallback: could not match the Dependabot alerts response against updated-dependencies-json, so treating it as no advisory match. $(echo "$RESULT" | head -c 300 | tr '\n' ' ')"
                           RESULT=""
                       }
@@ -588,16 +597,19 @@ jobs:
                       exit 1
                   fi
 
-                  BEST=""
+                  GATE=""
                   NAMED=0
                   if [ -n "$RESULT" ]; then
-                      BEST=$(echo "$RESULT" | jq -c '.best // empty')
+                      GATE=$(echo "$RESULT" | jq -c '.gate // empty')
                       NAMED=$(echo "$RESULT" | jq -r '.named')
                   fi
 
-                  if [ -z "$BEST" ]; then
-                      echo "pass=false" >> "$GITHUB_OUTPUT"
-                      echo "cvss=" >> "$GITHUB_OUTPUT"
+                  if [ -z "$GATE" ]; then
+                      {
+                          echo "pass=false"
+                          echo "cvss="
+                          echo "ghsa="
+                      } >> "$GITHUB_OUTPUT"
                       # Name the near misses. An alert rejected on ecosystem,
                       # directory or version is the first thing to check when
                       # a real security PR lands here.
@@ -610,11 +622,27 @@ jobs:
                           echo "No applicable open Dependabot alert found, so this is a routine version update."
                       fi
                   else
-                      GHSA=$(echo "$BEST" | jq -r '.ghsa')
-                      CVSS=$(echo "$BEST" | jq -r '.cvss')
-                      echo "pass=true" >> "$GITHUB_OUTPUT"
-                      echo "cvss=$CVSS" >> "$GITHUB_OUTPUT"
-                      echo "Advisory $GHSA (CVSS $CVSS) found via Dependabot alerts API."
+                      # A grouped PR can fix several advisories, and it is safe
+                      # to merge only if every one of them clears Gate 2, so
+                      # the lowest score is the one that gates. An advisory
+                      # with no usable score has an unknown severity, so it
+                      # gates ahead of any score and leaves cvss empty, which
+                      # the resolver fails closed on. The newlines are
+                      # stripped because ghsa goes to $GITHUB_OUTPUT.
+                      echo "$RESULT" | jq -r '.matched[]
+                          | "Advisory \(.ghsa) (CVSS \(.cvss // "unavailable")) on \(.packages) found via Dependabot alerts API."'
+                      GHSA=$(echo "$GATE" | jq -r '.ghsa' | tr -d '\r\n')
+                      CVSS=$(echo "$GATE" | jq -r '.cvss // empty')
+                      {
+                          echo "pass=true"
+                          echo "cvss=$CVSS"
+                          echo "ghsa=$GHSA"
+                      } >> "$GITHUB_OUTPUT"
+                      if [ -z "$CVSS" ]; then
+                          echo "Advisory $GHSA has no usable CVSS, so the PR cannot be gated on severity."
+                      else
+                          echo "Gating on the lowest CVSS, $CVSS from $GHSA."
+                      fi
                   fi
               env:
                   UPDATED_DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}
@@ -815,7 +843,10 @@ jobs:
                           REASON="$REASON (GitHub reported a CVSS of \`$REPORTED_CVSS\`, which carries no severity information)"
                       fi
                   elif [ "$GATE2_PASS" == "false" ]; then
-                      REASON="CVSS score ($CVSS) is below the threshold of $THRESHOLD"
+                      # FALLBACK_GHSA names the advisory the alerts API gated
+                      # on, the lowest-scored of a grouped PR. It is empty
+                      # when the score came from PR metadata.
+                      REASON="CVSS score ($CVSS${FALLBACK_GHSA:+, $FALLBACK_GHSA}) is below the threshold of $THRESHOLD"
                   elif [ "$GATE3_AVAILABLE" == "false" ]; then
                       # A missing score gets its own reason. fetch-metadata
                       # reports it as 0, which would otherwise read as a real
@@ -864,6 +895,7 @@ jobs:
                   METADATA_AVAILABLE: ${{ steps.cvss.outputs.available }}
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
                   CVSS: ${{ steps.cvss.outputs.value }}
+                  FALLBACK_GHSA: ${{ steps.gate1-fallback.outputs.ghsa }}
                   REPORTED_CVSS: ${{ steps.cvss.outputs.reported }}
                   THRESHOLD: ${{ inputs.cvss-threshold }}
                   GATE3_AVAILABLE: ${{ steps.gate3.outputs.available }}

@@ -1,0 +1,56 @@
+[
+  [
+    {
+      "dependency": {
+        "manifest_path": "pnpm-lock.yaml",
+        "package": {
+          "ecosystem": "npm",
+          "name": "zod"
+        }
+      },
+      "number": 175,
+      "security_advisory": {
+        "cvss": {
+          "score": 7.5
+        },
+        "ghsa_id": "GHSA-mrhx-c7xc-m3w5"
+      },
+      "security_vulnerability": {
+        "first_patched_version": {
+          "identifier": "4.6.6"
+        },
+        "package": {
+          "ecosystem": "npm",
+          "name": "zod"
+        }
+      },
+      "state": "open"
+    },
+    {
+      "dependency": {
+        "manifest_path": "pnpm-lock.yaml",
+        "package": {
+          "ecosystem": "npm",
+          "name": "follow-redirects"
+        }
+      },
+      "number": 191,
+      "security_advisory": {
+        "cvss": {
+          "score": 5.9
+        },
+        "ghsa_id": "GHSA-mrwp-f3q8-3g9p"
+      },
+      "security_vulnerability": {
+        "first_patched_version": {
+          "identifier": "1.16.2"
+        },
+        "package": {
+          "ecosystem": "npm",
+          "name": "follow-redirects"
+        }
+      },
+      "state": "open"
+    }
+  ]
+]

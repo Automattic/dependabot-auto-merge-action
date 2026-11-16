@@ -132,6 +132,27 @@ run_merge_step() {
     [ "$(log_count 'pr edit')" -eq 1 ]
 }
 
+# In a grouped PR the fallback gates on the lowest-scored of several
+# advisories, so the reason names the one that failed. When PR metadata
+# supplied the score there is only one advisory, and no ID to add.
+@test "a below-threshold CVSS names the advisory the fallback gated on" {
+    METADATA_AVAILABLE=true GATE2_PASS=false CVSS=5.9 THRESHOLD=7.0 \
+        FALLBACK_GHSA=GHSA-mrwp-f3q8-3g9p REVIEW_TEAM='' \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run_step "$REVIEW_STEP"
+    log_has_call 'pr comment' '5.9,' 'GHSA-mrwp-f3q8-3g9p' 'below' '7.0'
+}
+
+@test "a below-threshold CVSS from PR metadata keeps the plain reason" {
+    METADATA_AVAILABLE=true GATE2_PASS=false CVSS=5.9 THRESHOLD=7.0 \
+        FALLBACK_GHSA='' REVIEW_TEAM='' \
+        REVIEW_LABEL=sirt-review-required PENDING_LABEL=auto-merge-pending \
+        run_step "$REVIEW_STEP"
+    log_has_call 'pr comment' '5.9' 'below' '7.0'
+    [ "$(log_count 'GHSA')" -eq 0 ]
+    [ "$(log_count '5.9,')" -eq 0 ]
+}
+
 # Gate 3 fails in two ways that need different reviewer action. Either a
 # real score is below the threshold, or there is no score at all.
 # fetch-metadata spells the second as 0, so without its own reason it read
