@@ -1878,6 +1878,42 @@ EOF
     [ "$(log_count 'ghe.example.com')" -ge 1 ]
 }
 
+# Print the gh api calls that do not name exactly this host.
+api_calls_without_host() {
+    grep -E '^gh api ' "$GH_STUB_LOG" | grep -vF -- "--hostname $1 " || true
+}
+
+@test "every gh api call names github.com when GH_HOST is unset" {
+    repo_set
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'gh api ')" -ge 2 ]
+    [ -z "$(api_calls_without_host github.com)" ]
+}
+
+@test "every gh api call names GH_HOST when it is set" {
+    repo_set
+    GH_HOST=ghe.example.com run_audit
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'gh api ')" -ge 2 ]
+    [ -z "$(api_calls_without_host ghe.example.com)" ]
+}
+
+@test "a checkout cloned from another host does not move the calls off github.com" {
+    # Without --hostname, gh api falls back to gh's default host, which can be
+    # a GHES server. The stub does not emulate gh's host resolution, so this
+    # test pins the flag that stops it rather than the resolution itself.
+    local clone="$BATS_TEST_TMPDIR/clone"
+    git init -q "$clone"
+    git -C "$clone" remote add origin git@ghe.example.com:a/b.git
+    repo_set
+    cd "$clone"
+    run_audit
+    [ "$status" -eq 0 ]
+    [ -z "$(api_calls_without_host github.com)" ]
+    [ "$(log_count 'ghe.example.com')" -eq 0 ]
+}
+
 # --- parse failures -----------------------------------------------------------
 
 @test "the run fails loudly rather than reporting a confident verdict when the sweep cannot be read" {
