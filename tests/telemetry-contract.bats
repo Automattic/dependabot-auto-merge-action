@@ -112,6 +112,30 @@ only_problem() {
     only_problem 'is not declared for scheduled_merge_failed'
 }
 
+# --- event_id, which the endpoint deduplicates on -------------------------
+
+@test "an event without an event_id is rejected" {
+    reject missing-event-id
+    only_problem 'missing required field event_id'
+}
+
+@test "an event_id naming another job is rejected" {
+    reject event-id-wrong-job
+    only_problem 'event_id job preflight does not match job evaluate_pr'
+}
+
+@test "a scheduled merge event_id without its PR is rejected" {
+    # That job sends one event per PR, so without the PR every event in the
+    # run would share an ID and the endpoint would keep only the first.
+    reject scheduled-event-id-without-pr
+    only_problem 'event_id of a scheduled_merge event must end in its pr 501'
+}
+
+@test "two events sharing an event_id are rejected" {
+    reject duplicate-event-id
+    only_problem 'is also the event_id of first_pr_in_run'
+}
+
 # --- the endpoint's body cap ----------------------------------------------
 
 @test "a body over the endpoint's cap is rejected before it is sent" {

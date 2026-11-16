@@ -4,7 +4,7 @@ Machine-checked. `node docs/telemetry/validate.mjs` validates every example in `
 
 ```
 Checked 19 example payloads against 15 declared outcomes.
-Largest body 715 bytes, cap 8192.
+Largest body 764 bytes, cap 8192.
 No problems found.
 ```
 
@@ -17,15 +17,17 @@ The outcomes and fields describe the workflow as of v1.9. The contract was first
 
 ## Request
 
-The transport is not settled. The RFC weighs a new authenticated `wpcom/v2/ci-telemetry` endpoint against the existing `/logstash` endpoint. This contract fixes the event's fields, which sit in `properties` either way, so it holds for both. `event-schema.json` records the endpoint the RFC recommends:
+The RFC settled on a new authenticated wpcom endpoint of our own. The existing `/logstash` endpoint was rejected because it has no auth, sets no retention, and accepts no `success`, `duration` or `url`.
 
 ```
-POST https://public-api.wordpress.com/wpcom/v2/ci-telemetry
+POST https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
 Content-Type: application/json
-X-CI-Telemetry-Token: <token>
+X-Dependabot-Auto-Merge-Token: <token>
 ```
 
-One event per job, and one per PR from the scheduled job. Body cap 8 KiB, and the largest example is 715 bytes. Responses are 200 for an accepted event including one reporting a failure, 400 for a validation error, 403 for a bad token, 413 over the cap.
+A caller passes the URL and the token as the `telemetry-endpoint` and `telemetry-token` secrets, and the workflow sends nothing unless both are set.
+
+One event per job, and one per PR from the scheduled job. Body cap 8 KiB, and the largest example is 764 bytes. Responses are 200 for an accepted event including one reporting a failure, 400 for a validation error, 403 for a bad token, 413 over the cap.
 
 A passing example, the case where every gate cleared:
 
@@ -39,6 +41,7 @@ A passing example, the case where every gate cleared:
   "github_host": "github.com",
   "ci_provider": "github_actions",
   "build_url": "https://github.com/Automattic/some-repo/actions/runs/1234567897",
+  "event_id": "github.com-1234567897-1-evaluate_pr",
   "event_action": "opened",
   "duration": 15.8,
   "pr": "487",
@@ -66,6 +69,17 @@ Fifteen, each pinned to one job.
 - Scheduled merge: `scheduled_merge_merged`, `scheduled_merge_skipped`, `scheduled_merge_failed`, `scheduled_merge_evidence_unreadable`
 
 `success` is false for four of them, `preflight_fail`, `evaluate_error`, `scheduled_merge_failed` and `scheduled_merge_evidence_unreadable`. A PR routed to human review is the action working correctly, so every gate outcome stays `success: true` and `severity: info`. That keeps a review-routing spike out of any failure alert, and `cvss_unavailable` gets its own panel and its own alert instead.
+
+## event_id
+
+Every event carries an `event_id`, built as `<github_host>-<run_id>-<run_attempt>-<job>`. The scheduled job sends one event per PR, so its events add `-<pr>`.
+
+- `github.com-1234567897-1-evaluate_pr`
+- `github.com-1234567898-1-scheduled_merge-487`
+
+The endpoint drops an event whose `event_id` it has already written, and still answers 200. curl retries on a timeout, a refused connection, or a 408, 429 or 5xx response, so without this a retry after a lost response would write the event twice. A retry reuses the ID. A re-run of the workflow gets a new `run_attempt`, so its events are new ones and are counted.
+
+The validator checks that each part matches the field it repeats (`github_host`, the run in `build_url`, `job` and `pr`), and that no two examples share an ID.
 
 ## Merge mode
 
@@ -135,6 +149,6 @@ Long term trend data does not live here. Logstash retention caps at six months, 
 
 ## Negative fixtures
 
-`validate.mjs` takes an optional path to an alternative examples file, which is how `tests/telemetry-contract/` is driven. Ten fixtures, one deliberate defect each, asserted by `tests/telemetry-contract.bats` on the exact message the validator produces. A fixture that starts failing for a different reason has stopped testing what it was written to test, so the assertion counts the problems as well as matching them.
+`validate.mjs` takes an optional path to an alternative examples file, which is how `tests/telemetry-contract/` is driven. Fourteen fixtures, one deliberate defect each, asserted by `tests/telemetry-contract.bats` on the exact message the validator produces. A fixture that starts failing for a different reason has stopped testing what it was written to test, so the assertion counts the problems as well as matching them.
 
 The coverage check that every declared outcome has an example runs only over `examples.json`. Over a fixture it would report every declared outcome as uncovered, and those errors alone would keep the run red after the defect the fixture exists to catch was fixed.

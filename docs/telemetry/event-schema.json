@@ -1,8 +1,8 @@
 {
-  "$comment": "Wire contract for the request body the action POSTs to wpcom/v2/ci-telemetry. Machine-checked by validate.mjs. Types here are the types that must survive into the Logstash properties object, so changing one is an Elasticsearch mapping change, not a rename.",
+  "$comment": "Wire contract for the request body the action POSTs to wpcom/v2/dependabot-auto-merge/telemetry. Machine-checked by validate.mjs. Types here are the types that must survive into the Logstash properties object, so changing one is an Elasticsearch mapping change, not a rename.",
   "feature": "dependabot_auto_merge",
-  "endpoint": "https://public-api.wordpress.com/wpcom/v2/ci-telemetry",
-  "auth_header": "X-CI-Telemetry-Token",
+  "endpoint": "https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry",
+  "auth_header": "X-Dependabot-Auto-Merge-Token",
   "body_cap_bytes": 8192,
 
   "outcomes": {
@@ -53,12 +53,13 @@
     "github_host":        { "type": "string", "required": true,  "enum": ["github.com", "github.a8c.com"], "destination": "properties" },
     "ci_provider":        { "type": "string", "required": true,  "const": "github_actions", "destination": "properties" },
     "build_url":          { "type": "string", "required": true,  "pattern": "^https://", "destination": "top_level_url" },
+    "event_id":           { "type": "string", "required": true,  "pattern": "^(github\\.com|github\\.a8c\\.com)-[0-9]+-[0-9]+-(preflight|evaluate_pr|scheduled_merge)(-[0-9]+)?$", "destination": "properties", "note": "<github_host>-<run_id>-<run_attempt>-<job>, plus -<pr> on scheduled_merge events, since that job sends one event per PR. The endpoint drops an event whose event_id it has already written, which is how a curl retry after a lost response avoids a duplicate. A re-run has a new run_attempt, so its events are new." },
 
     "pr":                 { "type": "string", "required": false, "pattern": "^[0-9]+$", "destination": "properties", "note": "String, not integer. ai_review already maps properties.pr as a string in the shared index." },
     "pr_head_sha":        { "type": "string", "required": false, "destination": "top_level_commit" },
     "event_action":       { "type": "string", "required": false, "enum": ["opened", "synchronize", "reopened", "labeled", "unlabeled", "auto_merge_enabled", "schedule"], "destination": "properties", "note": "auto_merge_enabled is in the README caller's types, so a fast-track is evaluated as it happens. unlabeled is no longer in the README caller, but a caller that still lists it sends it, and rejecting it would lose the event." },
     "duration":           { "type": "number", "required": false, "destination": "top_level" },
-    "fail_reason":        { "type": "string", "required": false, "nullable": true, "destination": "properties" },
+    "fail_reason":        { "type": "string", "required": false, "destination": "properties", "note": "Left out when the outcome has no reason. Never null, since ai_review maps properties.fail_reason as a string." },
     "merge_mode":         { "type": "string", "required": false, "enum": ["unattended", "human-only"], "destination": "properties", "note": "The caller's merge-mode input, on every job's event. Optional because a caller before v1.9 has no mode to report. In human-only mode preflight warns rather than fails on auto_merge_disabled and no_required_checks, since nothing merges unattended." },
 
     "ghsa_id":            { "type": "string", "required": false, "pattern": "^GHSA-", "destination": "properties" },

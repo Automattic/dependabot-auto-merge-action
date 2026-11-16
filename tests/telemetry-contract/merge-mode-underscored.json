@@ -8,6 +8,7 @@
     "github_host": "github.com",
     "ci_provider": "github_actions",
     "build_url": "https://github.com/Automattic/some-repo/actions/runs/1",
+    "event_id": "github.com-1-1-preflight",
     "merge_mode": "human_only",
     "fail_reason": "no_required_checks"
   }

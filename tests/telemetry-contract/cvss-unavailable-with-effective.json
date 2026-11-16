@@ -8,6 +8,7 @@
     "github_host": "github.com",
     "ci_provider": "github_actions",
     "build_url": "https://github.com/Automattic/some-repo/actions/runs/1",
+    "event_id": "github.com-1-1-evaluate_pr",
     "pr": "500",
     "cvss_reported": "0.0",
     "cvss_effective": 7.5

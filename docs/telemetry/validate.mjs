@@ -5,7 +5,8 @@
 //
 // Four checks, in order of how expensive the mistake is to undo:
 //
-//   1. Every example conforms to event-schema.json.
+//   1. Every example conforms to event-schema.json, and no two examples
+//      share an event_id.
 //   2. The endpoint transform emits only top-level keys that log2logstash
 //      allows. Anything else is silently dropped by log2logstash, with no
 //      error, so this can only be caught here or by noticing missing data
@@ -166,11 +167,49 @@ function checkSchema(scenario, body) {
         fail(scenario, `outcome ${body.outcome} has no declared fail reasons but the body sets one`);
     }
 
+    checkEventId(scenario, body);
+
     const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
     if (bytes > schema.body_cap_bytes) {
         fail(scenario, `body is ${bytes} bytes, over the ${schema.body_cap_bytes} cap`);
     }
     return bytes;
+}
+
+// The endpoint drops an event whose event_id it has already written, so an ID
+// has to name exactly one event. Each part must agree with the field it
+// repeats, and only scheduled_merge, which sends one event per PR, adds the PR.
+const seenEventIds = new Map();
+
+function checkEventId(scenario, body) {
+    const id = body.event_id;
+    if (typeof id !== 'string') return;
+
+    const previous = seenEventIds.get(id);
+    if (previous) fail(scenario, `event_id ${id} is also the event_id of ${previous}, so the endpoint would drop one as a duplicate`);
+    seenEventIds.set(id, scenario);
+
+    // The schema pattern reports a malformed ID, so stop here.
+    const m = /^(.+?)-([0-9]+)-([0-9]+)-(preflight|evaluate_pr|scheduled_merge)(?:-([0-9]+))?$/.exec(id);
+    if (!m) return;
+    const [, host, runId, , job, pr] = m;
+
+    if (host !== body.github_host) {
+        fail(scenario, `event_id host ${host} does not match github_host ${body.github_host}`);
+    }
+    const urlRun = /\/actions\/runs\/([0-9]+)/.exec(body.build_url ?? '')?.[1];
+    if (urlRun !== undefined && runId !== urlRun) {
+        fail(scenario, `event_id run ${runId} does not match the run ${urlRun} in build_url`);
+    }
+    if (job !== body.job) {
+        fail(scenario, `event_id job ${job} does not match job ${body.job}`);
+    }
+    if (body.job === 'scheduled_merge' && pr !== body.pr) {
+        fail(scenario, `event_id of a scheduled_merge event must end in its pr ${body.pr}, got ${pr ?? 'no pr'}`);
+    }
+    if (body.job !== 'scheduled_merge' && pr !== undefined) {
+        fail(scenario, `event_id ends in a pr, which only scheduled_merge events carry`);
+    }
 }
 
 // ---------------------------------------------------------------------------
