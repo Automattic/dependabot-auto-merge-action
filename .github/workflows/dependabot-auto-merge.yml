@@ -249,15 +249,19 @@ jobs:
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                   }
                   # merge_mode only when it is a mode, so the event for a
-                  # mistyped one still meets the contract.
+                  # mistyped one still meets the contract. The endpoint drops
+                  # an event_id it has already written, so a retried send is
+                  # not counted twice, and a re-run has a new attempt.
                   base() {
                       jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
                           --arg host "${GITHUB_SERVER_URL#https://}" \
                           --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg id "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" \
                           --arg mode "${MERGE_MODE:-}" \
                           '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
                             job: $job, repo: $repo, github_host: $host,
-                            ci_provider: "github_actions", build_url: $url}
+                            ci_provider: "github_actions", build_url: $url,
+                            event_id: "\($host)-\($id)-\($job)"}
                            + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
                   echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
@@ -1325,15 +1329,19 @@ jobs:
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                   }
                   # merge_mode only when it is a mode, so the event for a
-                  # mistyped one still meets the contract.
+                  # mistyped one still meets the contract. The endpoint drops
+                  # an event_id it has already written, so a retried send is
+                  # not counted twice, and a re-run has a new attempt.
                   base() {
                       jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
                           --arg host "${GITHUB_SERVER_URL#https://}" \
                           --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg id "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" \
                           --arg mode "${MERGE_MODE:-}" \
                           '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
                             job: $job, repo: $repo, github_host: $host,
-                            ci_provider: "github_actions", build_url: $url}
+                            ci_provider: "github_actions", build_url: $url,
+                            event_id: "\($host)-\($id)-\($job)"}
                            + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
                   echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
@@ -1663,24 +1671,30 @@ jobs:
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                   }
                   # merge_mode only when it is a mode, so the event for a
-                  # mistyped one still meets the contract.
+                  # mistyped one still meets the contract. The endpoint drops
+                  # an event_id it has already written, so a retried send is
+                  # not counted twice, and a re-run has a new attempt.
                   base() {
                       jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
                           --arg host "${GITHUB_SERVER_URL#https://}" \
                           --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg id "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" \
                           --arg mode "${MERGE_MODE:-}" \
                           '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
                             job: $job, repo: $repo, github_host: $host,
-                            ci_provider: "github_actions", build_url: $url}
+                            ci_provider: "github_actions", build_url: $url,
+                            event_id: "\($host)-\($id)-\($job)"}
                            + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
                   echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
                   [ -s "$TELEMETRY_FILE" ] || { echo "No PR was decided on this run." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
                   BASE=$(base scheduled_merge)
+                  # One event per PR, so the PR completes each event_id.
                   while read -r line; do
                       emit "$(jq -c --argjson base "$BASE" --arg method "$MERGE_METHOD" --arg age "$AGE_DAYS" \
                           '$base + . + {event_action: "schedule", merge_method: $method,
-                                        age_days_config: ($age | tonumber)}' <<<"$line")"
+                                        age_days_config: ($age | tonumber),
+                                        event_id: "\($base.event_id)-\(.pr)"}' <<<"$line")"
                   done <"$TELEMETRY_FILE"
               env:
                   MERGE_METHOD: ${{ inputs.merge-method }}

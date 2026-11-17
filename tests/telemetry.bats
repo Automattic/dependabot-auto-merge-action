@@ -37,6 +37,7 @@ setup() {
     export GITHUB_REPOSITORY="acme/widgets"
     export GITHUB_SERVER_URL="https://github.com"
     export GITHUB_RUN_ID=1234567897
+    export GITHUB_RUN_ATTEMPT=1
     export MERGE_MODE=unattended
     export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md"
     : >"$GITHUB_STEP_SUMMARY"
@@ -347,6 +348,38 @@ scheduled() {
     [ "$status" -eq 0 ]
     [ -z "$(events)" ]
     grep -qF 'No PR was decided on this run.' "$GITHUB_STEP_SUMMARY"
+}
+
+# --- event_id ------------------------------------------------------------------
+
+@test "each job's event_id names the host, run, attempt and job" {
+    preflight preflight_pass
+    [ "$(field event_id)" = "github.com-1234567897-1-preflight" ]
+    evaluation
+    evaluate
+    [ "$(field event_id)" = "github.com-1234567897-1-evaluate_pr" ]
+}
+
+@test "a re-run gets a new event_id, so the endpoint counts it" {
+    GITHUB_RUN_ATTEMPT=2 preflight preflight_pass
+    [ "$(field event_id)" = "github.com-1234567897-2-preflight" ]
+    valid
+}
+
+@test "a run on github.a8c.com names that host in its event_id" {
+    GITHUB_SERVER_URL=https://github.a8c.com preflight preflight_pass
+    [ "$(field event_id)" = "github.a8c.com-1234567897-1-preflight" ]
+    valid
+}
+
+@test "each PR in one scheduled run gets its own event_id" {
+    # Without the PR every event in the run would share an ID, and the
+    # endpoint would keep only the first.
+    scheduled \
+        '{"outcome":"scheduled_merge_merged","pr":"301","pr_head_sha":"1111111111111111111111111111111111111111","pr_age_days":9.4}' \
+        '{"outcome":"scheduled_merge_failed","pr":"302","pr_head_sha":"2222222222222222222222222222222222222222","fail_reason":"merge_api_error","pr_age_days":12.1}'
+    [ "$(events | jq -r .event_id | paste -sd' ' -)" = "github.com-1234567897-1-scheduled_merge-301 github.com-1234567897-1-scheduled_merge-302" ]
+    valid
 }
 
 # --- every step ----------------------------------------------------------------
