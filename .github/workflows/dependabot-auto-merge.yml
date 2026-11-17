@@ -9,6 +9,12 @@ on:
             app-private-key:
                 description: 'Private key of the GitHub App named by app-client-id. Pass it from an Actions secret.'
                 required: false
+            telemetry-endpoint:
+                description: 'URL the workflow sends one telemetry event to per job, and per PR from the scheduled job. With telemetry-token. Without both, events go to the job summary only. Pass it from an organisation Actions secret.'
+                required: false
+            telemetry-token:
+                description: 'Token for telemetry-endpoint, sent in the X-Dependabot-Auto-Merge-Token header. Pass it from an organisation Actions secret.'
+                required: false
             token:
                 description: 'Token that can read Dependabot alerts, used by the Gate 1 alerts lookup when no App is passed. GITHUB_TOKEN cannot read Dependabot alerts here, so any repository with indirect dependencies needs the App or this secret. A fine-grained token needs Dependabot alerts read only. Falls back to GITHUB_TOKEN when not passed.'
                 required: false
@@ -78,10 +84,11 @@ permissions:
 # host not listed in SECEX_EGRESS_RULES. They read it from the workflow the run
 # started from, which is the caller, so this copy does not open anything. Each
 # caller sets the same value, as in the README. Without the badges host,
-# fetch-metadata reads every Gate 3 compatibility score as 0. github.com
+# fetch-metadata reads every Gate 3 compatibility score as 0, and without
+# public-api.wordpress.com no telemetry event leaves the runner. github.com
 # ignores it.
 env:
-    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com'
+    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'
 
 jobs:
     # Verifies the repo is actually configured for auto-merge before either
@@ -241,12 +248,25 @@ jobs:
               continue-on-error: true
               shell: bash
               run: |
-                  # Telemetry is dark. Each event is built to the contract in
+                  # Each event is built to the contract in
                   # docs/telemetry/event-schema.json and written to the log and
-                  # the job summary. Nothing is sent anywhere.
+                  # the job summary. It is sent only when the caller passes both
+                  # telemetry secrets. A failed send prints the HTTP status and
+                  # nothing else, never the response body or the token, and
+                  # never fails the step.
+                  SEND=false
+                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
                   emit() {
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+                      [ "$SEND" = true ] || return 0
+                      local code
+                      code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
+                          --max-time 10 --retry 2 --retry-connrefused \
+                          -H 'Content-Type: application/json' \
+                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                      echo "telemetry: sent, HTTP ${code:-000}"
                   }
                   # merge_mode only when it is a mode, so the event for a
                   # mistyped one still meets the contract. The endpoint drops
@@ -264,7 +284,7 @@ jobs:
                             event_id: "\($host)-\($id)-\($job)"}
                            + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
-                  echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
+                  if [ "$SEND" = true ]; then echo "### Telemetry (sent)"; else echo "### Telemetry (not sent)"; fi >> "$GITHUB_STEP_SUMMARY"
                   # No outcome means the check step stopped before writing
                   # one, which only an unexpected error does.
                   emit "$(jq -c --arg outcome "${OUTCOME:-preflight_fail}" \
@@ -277,6 +297,8 @@ jobs:
                   REASON: ${{ steps.preflight-checks.outputs.reason }}
                   EVENT_ACTION: ${{ inputs.event-name == 'schedule' && 'schedule' || github.event.action }}
                   MERGE_MODE: ${{ inputs.merge-mode }}
+                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
+                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
 
     # Runs on every Dependabot PR event. Checks eligibility gates and labels
     # the PR accordingly. The age gate is handled by the scheduled job below.
@@ -1324,12 +1346,25 @@ jobs:
               continue-on-error: true
               shell: bash
               run: |
-                  # Telemetry is dark. Each event is built to the contract in
+                  # Each event is built to the contract in
                   # docs/telemetry/event-schema.json and written to the log and
-                  # the job summary. Nothing is sent anywhere.
+                  # the job summary. It is sent only when the caller passes both
+                  # telemetry secrets. A failed send prints the HTTP status and
+                  # nothing else, never the response body or the token, and
+                  # never fails the step.
+                  SEND=false
+                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
                   emit() {
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+                      [ "$SEND" = true ] || return 0
+                      local code
+                      code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
+                          --max-time 10 --retry 2 --retry-connrefused \
+                          -H 'Content-Type: application/json' \
+                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                      echo "telemetry: sent, HTTP ${code:-000}"
                   }
                   # merge_mode only when it is a mode, so the event for a
                   # mistyped one still meets the contract. The endpoint drops
@@ -1347,7 +1382,7 @@ jobs:
                             event_id: "\($host)-\($id)-\($job)"}
                            + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
-                  echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
+                  if [ "$SEND" = true ]; then echo "### Telemetry (sent)"; else echo "### Telemetry (not sent)"; fi >> "$GITHUB_STEP_SUMMARY"
 
                   # The first step that failed names the reason. A step that
                   # never ran reports an empty outcome.
@@ -1444,6 +1479,8 @@ jobs:
               env:
                   JOB_STATUS: ${{ job.status }}
                   EVENT_ACTION: ${{ github.event.action }}
+                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
+                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   PR: ${{ github.event.pull_request.number }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -1670,12 +1707,25 @@ jobs:
               continue-on-error: true
               shell: bash
               run: |
-                  # Telemetry is dark. Each event is built to the contract in
+                  # Each event is built to the contract in
                   # docs/telemetry/event-schema.json and written to the log and
-                  # the job summary. Nothing is sent anywhere.
+                  # the job summary. It is sent only when the caller passes both
+                  # telemetry secrets. A failed send prints the HTTP status and
+                  # nothing else, never the response body or the token, and
+                  # never fails the step.
+                  SEND=false
+                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
                   emit() {
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+                      [ "$SEND" = true ] || return 0
+                      local code
+                      code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
+                          --max-time 10 --retry 2 --retry-connrefused \
+                          -H 'Content-Type: application/json' \
+                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                      echo "telemetry: sent, HTTP ${code:-000}"
                   }
                   # merge_mode only when it is a mode, so the event for a
                   # mistyped one still meets the contract. The endpoint drops
@@ -1693,7 +1743,7 @@ jobs:
                             event_id: "\($host)-\($id)-\($job)"}
                            + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
                   }
-                  echo "### Telemetry (not sent)" >> "$GITHUB_STEP_SUMMARY"
+                  if [ "$SEND" = true ]; then echo "### Telemetry (sent)"; else echo "### Telemetry (not sent)"; fi >> "$GITHUB_STEP_SUMMARY"
                   [ -s "$TELEMETRY_FILE" ] || { echo "No PR was decided on this run." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
                   BASE=$(base scheduled_merge)
                   # One event per PR, so the PR completes each event_id.
@@ -1708,3 +1758,5 @@ jobs:
                   AGE_DAYS: ${{ inputs.age-days }}
                   TELEMETRY_FILE: ${{ runner.temp }}/dependabot-auto-merge-telemetry.jsonl
                   MERGE_MODE: ${{ inputs.merge-mode }}
+                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
+                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}

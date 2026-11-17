@@ -18,9 +18,11 @@ permissions:
     statuses: write
 
 # SecEx runners read egress rules from this file, not from the workflow it
-# calls. The badges host serves the Gate 3 compatibility score.
+# calls. The badges host serves the Gate 3 compatibility score, and
+# public-api.wordpress.com receives telemetry once this caller passes the
+# telemetry secrets, which the pinned release does not accept yet.
 env:
-    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com'
+    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'
 
 jobs:
     dependabot-auto-merge:

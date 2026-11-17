@@ -1019,8 +1019,48 @@ with_input() {
     run_audit
     [ "$(rec .checks.caller_workflow.status)" = "pass" ]
     [ "$(rec .checks.alerts_token.status)" = "pass" ]
+    [[ $readme_caller == *"telemetry-token: \${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}"* ]]
     GH_HOST=github.a8c.com run_audit
     [ "$(rec '.risks | map(.id) | index("compat_score_unreachable")')" = "null" ]
+    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+}
+
+# --- SecEx egress for telemetry -------------------------------------------------
+
+# The base caller passes a token secret, so these add telemetry-token after it.
+TELEMETRY_SECRET='sub("QUALITYOPS_DEPENDABOT_ALERTS_TOKEN \\}\\}"; "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN }}\n      telemetry-token: ${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}")'
+BADGES_ONLY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,dependabot-badges.githubapp.com'"'"'\n\njobs:\n")'
+WITH_TELEMETRY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'"'"'\n\njobs:\n")'
+
+@test "on GHES a caller passing telemetry-token without the telemetry host is a risk" {
+    repo_set ".caller.text |= ($TELEMETRY_SECRET | $BADGES_ONLY)"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable") != null')" = "true" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "on GHES a caller passing telemetry-token with the telemetry host is no risk" {
+    repo_set ".caller.text |= ($TELEMETRY_SECRET | $WITH_TELEMETRY)"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+}
+
+@test "on GHES a caller that passes no telemetry-token needs no telemetry host" {
+    repo_set ".caller.text |= $BADGES_ONLY"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+}
+
+@test "on GHES a commented-out telemetry-token is not passed" {
+    repo_set '.caller.text |= sub("QUALITYOPS_DEPENDABOT_ALERTS_TOKEN \\}\\}"; "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN }}\n      # telemetry-token: x")'
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+}
+
+@test "on github.com the telemetry host does not matter" {
+    repo_set ".caller.text |= $TELEMETRY_SECRET"
+    run_audit
+    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
 }
 
 # --- SecEx egress for the compatibility score ---------------------------------

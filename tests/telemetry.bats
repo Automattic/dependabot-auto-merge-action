@@ -407,11 +407,98 @@ scheduled() {
     done
 }
 
-@test "nothing is sent" {
-    local f
-    for f in "$PREFLIGHT_EMIT" "$EVALUATE_EMIT" "$SCHEDULED_EMIT"; do
-        ! grep -qE 'curl|wget|gh api|https?://public-api' "$f"
+# A curl on PATH that records each call and answers with status $CURL_CODE,
+# and exits with $CURL_EXIT when set, as an unreachable host or a 4xx does. Headers passed
+# as @file are read, so the log shows what curl would have sent.
+stub_curl() {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    export CURL_LOG="$BATS_TEST_TMPDIR/curl.log"
+    : >"$CURL_LOG"
+    cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+{
+    echo "--- call"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -H) shift; if [[ $1 == @* ]]; then echo "header: $(cat "${1#@}")"; else echo "header: $1"; fi ;;
+            --data-binary) shift; echo "body: $1" ;;
+            https://*) echo "url: $1" ;;
+            *) echo "arg: $1" ;;
+        esac
+        shift
     done
+} >>"$CURL_LOG"
+# curl prints the -w status even when it fails, 000 when nothing answered.
+printf '%s' "${CURL_CODE:-200}"
+exit "${CURL_EXIT:-0}"
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "without the telemetry secrets nothing is sent" {
+    stub_curl
+    preflight preflight_pass
+    [ ! -s "$CURL_LOG" ]
+    grep -qF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY"
+}
+
+@test "with only one telemetry secret nothing is sent" {
+    stub_curl
+    TELEMETRY_ENDPOINT=https://example.test/telemetry preflight preflight_pass
+    [ ! -s "$CURL_LOG" ]
+    TELEMETRY_TOKEN=secret-value preflight preflight_pass
+    [ ! -s "$CURL_LOG" ]
+}
+
+@test "with both secrets each event is sent once, with its token header" {
+    stub_curl
+    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
+    preflight preflight_pass
+    [ "$(grep -c '^--- call' "$CURL_LOG")" -eq 1 ]
+    grep -qxF 'url: https://example.test/telemetry' "$CURL_LOG"
+    grep -qxF 'header: X-Dependabot-Auto-Merge-Token: secret-value' "$CURL_LOG"
+    grep -qxF 'header: Content-Type: application/json' "$CURL_LOG"
+    [ "$(sed -n 's/^body: //p' "$CURL_LOG" | jq -r .event_id)" = "github.com-1234567897-1-preflight" ]
+    grep -qF '### Telemetry (sent)' "$GITHUB_STEP_SUMMARY"
+    grep -qxF 'telemetry: sent, HTTP 200' <<<"$output"
+}
+
+@test "the send retries a transient failure and caps its wait" {
+    stub_curl
+    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
+    preflight preflight_pass
+    local args
+    args=$(sed -n 's/^arg: //p' "$CURL_LOG" | paste -sd' ' -)
+    [[ $args == *"--max-time 10"* ]]
+    [[ $args == *"--retry 2"* ]]
+    [[ $args == *"--retry-connrefused"* ]]
+}
+
+@test "each PR in a scheduled run is sent as its own event" {
+    stub_curl
+    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
+    scheduled \
+        '{"outcome":"scheduled_merge_merged","pr":"301","pr_head_sha":"1111111111111111111111111111111111111111","pr_age_days":9.4}' \
+        '{"outcome":"scheduled_merge_failed","pr":"302","pr_head_sha":"2222222222222222222222222222222222222222","fail_reason":"merge_api_error","pr_age_days":12.1}'
+    [ "$(grep -c '^--- call' "$CURL_LOG")" -eq 2 ]
+}
+
+@test "an unreachable endpoint leaves the step green and prints no token" {
+    stub_curl
+    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value CURL_EXIT=7 CURL_CODE=000
+    evaluation
+    evaluate
+    grep -qxF 'telemetry: sent, HTTP 000' <<<"$output"
+    ! grep -qF secret-value <<<"$output"
+    ! grep -qF secret-value "$GITHUB_STEP_SUMMARY"
+}
+
+@test "a rejected event prints only its status" {
+    stub_curl
+    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value CURL_EXIT=22 CURL_CODE=403
+    preflight preflight_pass
+    grep -qxF 'telemetry: sent, HTTP 403' <<<"$output"
 }
 
 # Last, so it sees every event the tests above built. bats runs a file's
