@@ -826,15 +826,17 @@ jobs:
               # suite can drive the extracted script with exactly these flags.
               shell: bash
               run: |
-                  # fail_closed REASON: no score covers the PR, so route it to
-                  # review and say why in the routing comment.
+                  # fail_closed CODE REASON: no score covers the PR, so route it
+                  # to review and say why in the routing comment. CODE is the
+                  # declared telemetry reason, REASON the sentence a person reads.
                   fail_closed() {
                       {
                           echo "available=false"
                           echo "pass=false"
-                          echo "reason=$(printf '%s' "$1" | tr -d '\r\n')"
+                          echo "unavailable-reason=$1"
+                          echo "reason=$(printf '%s' "$2" | tr -d '\r\n')"
                       } >> "$GITHUB_OUTPUT"
-                      echo "Gate 3 fails closed: $1."
+                      echo "Gate 3 fails closed: $2."
                       exit 0
                   }
 
@@ -847,7 +849,7 @@ jobs:
                   # direct change fetch-metadata did not list.
                   if ! FILES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" 2>&1); then
                       echo "::warning::Gate 3: could not list the files in PR #$PR_NUMBER. $(echo "$FILES" | head -c 300 | tr '\n' ' ')"
-                      fail_closed "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
+                      fail_closed pr_files_unreadable "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
                   fi
 
                   # A changed line counts as a dependency change when it is a
@@ -896,12 +898,12 @@ jobs:
                                     | select(.name | IN($listed[]) | not) | . + {file: $file}]}
                       ' <<<"$FILES" 2>&1); then
                       echo "::warning::Gate 3: could not read the files in PR #$PR_NUMBER. $(echo "$MANIFESTS" | head -c 300 | tr '\n' ' ')"
-                      fail_closed "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
+                      fail_closed pr_files_unreadable "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
                   fi
 
                   UNPATCHED=$(jq -r '.unpatched | join(", ")' <<<"$MANIFESTS")
                   if [ -n "$UNPATCHED" ]; then
-                      fail_closed "GitHub sent no diff for $UNPATCHED, so unlisted direct dependency changes cannot be ruled out"
+                      fail_closed manifest_diff_missing "GitHub sent no diff for $UNPATCHED, so unlisted direct dependency changes cannot be ruled out"
                   fi
                   UNLISTED=$(jq -r '
                       .unlisted | group_by(.file)
@@ -910,7 +912,7 @@ jobs:
                                    else "\(.name) \(.from) → \(.to)" end) | join(", ")) + ")")
                       | join(" and ")' <<<"$MANIFESTS")
                   if [ -n "$UNLISTED" ]; then
-                      fail_closed "the PR also changes direct dependencies in $UNLISTED, which have no compatibility score"
+                      fail_closed unlisted_direct_changes "the PR also changes direct dependencies in $UNLISTED, which have no compatibility score"
                   fi
 
                   # fetch-metadata sets dependency-type to the most direct type
@@ -926,7 +928,7 @@ jobs:
                   # it fails closed rather than trusting that.
                   CHANGED_MANIFESTS=$(jq -r '.files | join(", ")' <<<"$MANIFESTS")
                   if [ "$DEPENDENCY_TYPE" = "indirect" ] && [ -n "$CHANGED_MANIFESTS" ]; then
-                      fail_closed "the PR changes $CHANGED_MANIFESTS, but fetch-metadata lists only indirect dependencies, so the change could not be matched to a scored dependency"
+                      fail_closed indirect_manifest_change "the PR changes $CHANGED_MANIFESTS, but fetch-metadata lists only indirect dependencies, so the change could not be matched to a scored dependency"
                   fi
                   if [ "$DEPENDENCY_TYPE" = "indirect" ]; then
                       echo "pass=true" >> "$GITHUB_OUTPUT"
@@ -960,11 +962,12 @@ jobs:
                       echo "::warning::Gate 3: could not read updated-dependencies-json, so no compatibility score is available. $(echo "$RESULT" | head -c 300 | tr '\n' ' ')"
                       RESULT='{"available": false, "dependency": "", "unreadable": true}'
                   fi
-                  # Why no score was usable, for telemetry.
+                  # Why no score was usable, for telemetry. The reason output
+                  # stays the routing comment's sentence, so this is its own.
                   jq -r 'if .available then empty
-                         elif .unreadable then "reason=metadata_unreadable"
-                         elif .dependency == "" then "reason=no_direct_dependencies"
-                         else "reason=no_usable_score" end' <<<"$RESULT" >> "$GITHUB_OUTPUT"
+                         elif .unreadable then "unavailable-reason=metadata_unreadable"
+                         elif .dependency == "" then "unavailable-reason=no_direct_dependencies"
+                         else "unavailable-reason=no_usable_score" end' <<<"$RESULT" >> "$GITHUB_OUTPUT"
 
                   # Newlines are stripped because the name goes to $GITHUB_OUTPUT,
                   # where one would start a new output line.
@@ -1374,7 +1377,7 @@ jobs:
                       OUTCOME=below_cvss_threshold
                   elif [ "$GATE3_PASS" != true ] && [ "$GATE3_AVAILABLE" = false ]; then
                       OUTCOME=compat_unavailable
-                      REASON=$GATE3_REASON
+                      REASON=$GATE3_UNAVAILABLE_REASON
                   elif [ "$GATE3_PASS" != true ]; then
                       OUTCOME=below_compat_threshold
                   else
@@ -1463,7 +1466,7 @@ jobs:
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
                   GATE3_PASS: ${{ steps.gate3.outputs.pass }}
                   GATE3_AVAILABLE: ${{ steps.gate3.outputs.available }}
-                  GATE3_REASON: ${{ steps.gate3.outputs.reason }}
+                  GATE3_UNAVAILABLE_REASON: ${{ steps.gate3.outputs.unavailable-reason }}
                   COMPAT_SCORE: ${{ steps.gate3.outputs.score }}
                   COMPAT_THRESHOLD: ${{ inputs.compatibility-threshold }}
                   COMPAT_DEPENDENCY: ${{ steps.gate3.outputs.dependency }}

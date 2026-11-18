@@ -138,7 +138,7 @@ evaluation() {
     export ALERTS_CREDENTIAL=app
     export CVSS_AVAILABLE=true CVSS_REPORTED=9.8 CVSS_VALUE=9.8 CVSS_THRESHOLD=7.0
     export GATE2_PASS=true
-    export GATE3_PASS=true GATE3_AVAILABLE=true GATE3_REASON="" COMPAT_SCORE=94
+    export GATE3_PASS=true GATE3_AVAILABLE=true GATE3_UNAVAILABLE_REASON="" COMPAT_SCORE=94
     export COMPAT_THRESHOLD=80 COMPAT_DEPENDENCY=webpack
     export WITHDRAWN=""
     export O_META=success O_FAST_TRACK=success O_FAST_TRACK_AUDIT=skipped
@@ -246,12 +246,21 @@ evaluate() {
 
 @test "no usable compatibility score is compat_unavailable with its reason" {
     evaluation
-    export GATE3_PASS=false GATE3_AVAILABLE=false GATE3_REASON=no_usable_score COMPAT_SCORE=""
+    export GATE3_PASS=false GATE3_AVAILABLE=false GATE3_UNAVAILABLE_REASON=no_usable_score COMPAT_SCORE=""
     evaluate
     [ "$(field outcome)" = "compat_unavailable" ]
     [ "$(field fail_reason)" = "no_usable_score" ]
     [ "$(field compat_score)" = "<absent>" ]
     [ "$(field compat_threshold)" = "80" ]
+    valid
+}
+
+@test "an unlisted manifest change is compat_unavailable with its reason" {
+    evaluation
+    export GATE3_PASS=false GATE3_AVAILABLE=false GATE3_UNAVAILABLE_REASON=unlisted_direct_changes COMPAT_SCORE=""
+    evaluate
+    [ "$(field outcome)" = "compat_unavailable" ]
+    [ "$(field fail_reason)" = "unlisted_direct_changes" ]
     valid
 }
 
