@@ -122,7 +122,6 @@ log2logstash drops any top-level key outside `log2logstash_allowed_parameters()`
   "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081",
   "url": "https://github.com/Automattic/some-repo/actions/runs/1234567897",
   "properties": { "...": "everything else" },
-  "index": "log2logstash",
   "es_retention": "3m"
 }
 ```

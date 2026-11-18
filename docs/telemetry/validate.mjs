@@ -231,7 +231,6 @@ function transform(body) {
         severity: declared.severity,
         success: declared.success ? SUCCESS_TRUE : SUCCESS_FALSE,
         properties,
-        index: 'log2logstash',
         es_retention: '3m',
     };
 
