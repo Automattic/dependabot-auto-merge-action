@@ -37,7 +37,7 @@
   "fail_reasons": {
     "preflight_fail": ["auto_merge_disabled", "no_required_checks", "repo_metadata_unreadable", "invalid_merge_mode"],
     "preflight_warn": ["auto_merge_unverifiable", "classic_protection_unverifiable", "rulesets_unreadable", "auto_merge_disabled", "no_required_checks"],
-    "compat_unavailable": ["no_usable_score", "no_direct_dependencies", "metadata_unreadable"],
+    "compat_unavailable": ["no_usable_score", "no_direct_dependencies", "metadata_unreadable", "pr_files_unreadable", "manifest_diff_missing", "unlisted_direct_changes", "indirect_manifest_change"],
     "evaluate_error": ["fast_track_read_failed", "comment_read_failed", "app_token_mint_failed", "alerts_api_failed", "gate_step_failed", "labeling_failed", "eligibility_write_failed", "unknown"],
     "scheduled_merge_skipped": ["no_eligibility_evidence", "eligibility_withdrawn", "not_mergeable_yet", "auto_merge_enabled"],
     "scheduled_merge_failed": ["merge_api_error"],
