@@ -241,6 +241,8 @@ It also reports risks, which never change a verdict: a strict required-status-ch
 
 Each adopted repository's merge mode is in its record, and in the `table`, `csv` and `summary` views. A caller with no `schedule` trigger and no `merge-mode` counts as `human-only`. For a `human-only` repository, the checks that only the scheduled merge needs (checks 1, 2, 7 and 8) report `na` rather than `fail`, keeping their detail, and the approval and restricted-update risks are dropped, since a person merges each PR.
 
+A repository that has not adopted yet has no caller to read a mode from, so it is judged as `unattended`. To plan its rollout as `human-only`, pass `--merge-mode human-only`. The flag applies only to repositories with no caller workflow, and never overrides a caller's own mode. Its record shows `merge_mode.source` as `flag`, each `na` detail says the mode was declared by the flag, and the table marks the mode with `*`.
+
 ### Output
 
 `--out-dir` always receives `repos.jsonl`, one JSON record per repository, plus a `run.json` describing the run. `--format` selects the rendered views: `table`, `team`, `summary`, `csv` or `jsonl`, and is repeatable. `--from-jsonl` re-renders a previous run's artifact and issues no API call at all. The default `--out-dir` is `$XDG_STATE_HOME/dependabot-auto-merge/audit` (`~/.local/state/dependabot-auto-merge/audit` when `XDG_STATE_HOME` is unset), so a run never writes into the checkout you start it from.

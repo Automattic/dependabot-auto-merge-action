@@ -61,6 +61,10 @@ Scope:
 Expectations:
   --merge-method <m>         squash|merge|rebase (default squash). Which repo
                              merge setting the audit requires.
+  --merge-mode <m>           unattended|human-only. The merge mode planned for
+                             a repo with no caller workflow yet, so it is
+                             judged as it will be once adopted. A repo with a
+                             caller always uses the caller's mode.
   --fast-track-label <name>  Default security-fast-track.
   --pending-label <name>     Default auto-merge-pending.
   --review-label <name>      Default sirt-review-required.
@@ -1137,6 +1141,7 @@ assemble() {
         --slurpfile teams_in "$WORK/teams.json" \
         --slurpfile activity_in "$WORK/activity.json" \
         --arg merge_method "$MERGE_METHOD" \
+        --arg planned_mode "$MERGE_MODE" \
         --arg ft "$FAST_TRACK_LABEL" \
         --arg pend "$PENDING_LABEL" \
         --arg sirt "$REVIEW_LABEL" \
@@ -1598,15 +1603,22 @@ assemble() {
                  else . end)
              else . end)
 
+          # --merge-mode applies only where the caller was read and is absent, never over an unread one.
+          | (if .checks.caller_workflow.status == "na" and $planned_mode != "" then
+               .caller.merge_mode = {mode: $planned_mode, source: "flag"}
+             else . end)
+
           # A human-only repo merges nothing on its own, so a setting that
           # only stops the merge this workflow makes cannot block it. Preflight
           # warns on these in that mode rather than failing. The detail is
           # kept, since a person who enables auto-merge still needs them.
           | (if .caller.merge_mode.mode == "human-only" then
-               .checks |= with_entries(
+               (if .caller.merge_mode.source == "flag" then "human-only (declared by --merge-mode, no caller yet)"
+                else "human-only" end) as $why
+               | .checks |= with_entries(
                  if ((.key | IN("auto_merge", "required_checks", "merge_method", "push_restrictions"))
                      and .value.status == "fail")
-                 then .value |= (.status = "na" | .detail = "human-only, so this does not block: \(.detail)")
+                 then .value |= (.status = "na" | .detail = "\($why), so this does not block: \(.detail)")
                  else . end)
                | .risks |= map(select(.id | IN("approval_rule", "update_restricted") | not))
              else . end)
@@ -1724,7 +1736,8 @@ render_table() {
     jq -r '
         [.repo,
          .verdict,
-         (.caller.merge_mode.mode // "-"),
+         (if .caller.merge_mode.source == "flag" then .caller.merge_mode.mode + "*"
+          else .caller.merge_mode.mode // "-" end),
          (.owner.team // "(unassigned)"),
          (if .wave.band == null then "-" else ("w" + (.wave.band | tostring)) end),
          (if .verdict == "na" then "no dependencies to scan"
@@ -1734,9 +1747,14 @@ render_table() {
         | @tsv
     ' | {
         printf '%-58s %-8s %-11s %-22s %-4s %s\n' "REPOSITORY" "VERDICT" "MODE" "TEAM" "WAVE" "BLOCKERS"
+        declared=false
         while IFS=$'\t' read -r repo verdict mode team wave blockers; do
             printf '%-58s %-8s %-11s %-22s %-4s %s\n' "$repo" "$verdict" "$mode" "$team" "$wave" "$blockers"
+            [[ $mode != *'*' ]] || declared=true
         done
+        if $declared; then
+            printf '\n* merge mode declared by --merge-mode, not read from a caller workflow\n'
+        fi
     }
 }
 
@@ -1836,6 +1854,7 @@ FILTER_TEAMS=""
 FILTER_STATUS=""
 FILTER_WAVE=""
 MERGE_METHOD="squash"
+MERGE_MODE=""
 FAST_TRACK_LABEL="security-fast-track"
 PENDING_LABEL="auto-merge-pending"
 REVIEW_LABEL="sirt-review-required"
@@ -1911,6 +1930,11 @@ while [[ $# -gt 0 ]]; do
             [[ $2 != -* ]] || die_usage "--merge-method needs a value, got option '$2'"
             MERGE_METHOD=$2; shift 2 ;;
         --merge-method=*) MERGE_METHOD=${1#--merge-method=}; shift ;;
+        --merge-mode)
+            need_value "$1" $#
+            [[ $2 != -* ]] || die_usage "--merge-mode needs a value, got option '$2'"
+            MERGE_MODE=$2; shift 2 ;;
+        --merge-mode=*) MERGE_MODE=${1#--merge-mode=}; shift ;;
         --fast-track-label)
             need_value "$1" $#
             [[ $2 != -* ]] || die_usage "--fast-track-label needs a value, got option '$2' — use --fast-track-label='$2'"
@@ -2040,6 +2064,10 @@ done
 case $MERGE_METHOD in
     squash | merge | rebase) ;;
     *) die_usage "invalid --merge-method '$MERGE_METHOD' — expected squash, merge or rebase" ;;
+esac
+case $MERGE_MODE in
+    "" | unattended | human-only) ;;
+    *) die_usage "invalid --merge-mode '$MERGE_MODE' — expected unattended or human-only" ;;
 esac
 [[ $JOBS =~ ^[0-9]+$ && $JOBS -ge 1 && $JOBS -le 16 ]] ||
     die_usage "invalid --jobs '$JOBS' — expected an integer between 1 and 16"
