@@ -25,7 +25,9 @@ Report which repositories are ready for the dependabot-auto-merge reusable
 workflow, and what each one is missing.
 
 Read-only. This script never issues a non-GET request, so it is safe to hand
-to anyone who wants to check their own repositories.
+to anyone who wants to check their own repositories. Its only local writes are
+the report files in --out-dir, which defaults to a per-user directory outside
+any checkout.
 
 Every check reports one of four states:
   pass      configured
@@ -88,7 +90,7 @@ Expectations:
 Output:
   --format <f>               jsonl|table|team|summary|csv (default table).
                              Repeatable. jsonl is always written to --out-dir.
-  --out-dir <dir>            Default .audit
+  --out-dir <dir>            Default $XDG_STATE_HOME/dependabot-auto-merge/audit
   --from-jsonl <file>        Re-render from a previous run. Issues no API call.
   --explain-owners           Show why each team was kept or dropped.
   --exit-code                Exit 1 when any repository is blocked.
@@ -1850,7 +1852,7 @@ EXCLUDE_TEAMS="$DEFAULT_EXCLUDE_TEAMS"
 MAX_TEAM_SIZE="25%"
 MAX_OWNER_CANDIDATES=3
 FORMATS=""
-OUT_DIR=".audit"
+OUT_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dependabot-auto-merge/audit"
 FROM_JSONL=""
 EXPLAIN_OWNERS=false
 EXIT_CODE=false

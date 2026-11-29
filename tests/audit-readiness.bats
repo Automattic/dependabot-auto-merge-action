@@ -222,6 +222,16 @@ rec() {
     [ "$(log_count 'gh pr')" -eq 0 ]
 }
 
+@test "without --out-dir the report goes to the state dir, not the current directory" {
+    repo_set
+    mkdir -p "$BATS_TEST_TMPDIR/target-checkout"
+    cd "$BATS_TEST_TMPDIR/target-checkout"
+    XDG_STATE_HOME="$BATS_TEST_TMPDIR/state" run "$SCRIPT" --repo acme/widgets --format jsonl
+    [ "$status" -eq 0 ]
+    [ -s "$BATS_TEST_TMPDIR/state/dependabot-auto-merge/audit/repos.jsonl" ]
+    [ -z "$(ls -A "$BATS_TEST_TMPDIR/target-checkout")" ]
+}
+
 @test "--from-jsonl re-renders with no API call at all" {
     repo_set
     run_audit
