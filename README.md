@@ -221,7 +221,7 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 | `pass` | configured |
 | `fail` | positively observed as not configured |
 | `unknown` | your token cannot see it |
-| `na` | the repo has no npm or Composer manifest, so the check cannot apply |
+| `na` | the repo has no dependency manifest Dependabot reads (npm, Composer, Maven, Gradle, pip, Bundler, Go, Cargo, NuGet, Hex, Pub or Swift) and no open alert, so the check cannot apply |
 
 **`unknown` is not `fail`.** Several of the settings this audit reads are only visible to a token with write or admin access. A repo you cannot fully see is reported `unknown`, never as broken. A repo is `ready` only when nothing failed and nothing is unknown.
 

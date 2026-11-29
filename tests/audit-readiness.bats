@@ -1891,6 +1891,41 @@ EOF
     [[ $output != *"wnull"* ]]
 }
 
+# A repo whose only manifest is $1 at the root, with no Dependabot config.
+only_manifest() {
+    repo_set ". * {depYml: null, depYaml: null, root: {entries: [{name: \"$1\", type: \"blob\"}]}}"
+    fixture GET_repos_acme_widgets_git_trees_main_recursive_1 <<EOF
+{"truncated":false,"tree":[{"type":"blob","path":"$1"}]}
+EOF
+}
+
+@test "a Maven repo (pom.xml only) has dependencies to scan" {
+    only_manifest pom.xml
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .verdict)" != "na" ]
+    [ "$(rec .checks.dependabot_config.status)" = "pass" ]
+}
+
+@test "a pip repo (requirements.txt only) has dependencies to scan" {
+    only_manifest requirements.txt
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .verdict)" != "na" ]
+    [ "$(rec .checks.dependabot_config.status)" = "pass" ]
+}
+
+@test "a repo with open alerts is never na, whatever its manifests" {
+    repo_set '. * {depYml: null, depYaml: null, openAlerts: {totalCount: 3},
+                   root: {entries: [{name: "README.md", type: "blob"}]}}'
+    fixture GET_repos_acme_widgets_git_trees_main_recursive_1 <<'EOF'
+{"truncated":false,"tree":[{"type":"blob","path":"README.md"}]}
+EOF
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .verdict)" != "na" ]
+}
+
 @test "--format csv emits the documented header" {
     repo_set
     run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --format csv
@@ -2054,4 +2089,15 @@ audit_readme_caller_with() {
     [ "$(rec .caller.review_team)" = "my-org/security-team, my-org/my-team" ]
     [ "$(rec .caller.review_users)" = "octocat" ]
     [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+}
+
+@test "a nested pom.xml needs a directory mapping, not a root pass" {
+    repo_set '. * {depYml: null, depYaml: null, root: {entries: [{name: "services", type: "tree"}]}}'
+    fixture GET_repos_acme_widgets_git_trees_main_recursive_1 <<'JSON'
+{"truncated":false,"tree":[{"type":"blob","path":"services/api/pom.xml"}]}
+JSON
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .checks.dependabot_config.status)" = "fail" ]
+    [[ "$(rec .checks.dependabot_config.detail)" == *"services/api/pom.xml"* ]]
 }
