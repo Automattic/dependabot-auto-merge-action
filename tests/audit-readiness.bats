@@ -1124,6 +1124,43 @@ with_input() {
     [ "$(rec '.blockers | index("caller_workflow")')" = "null" ]
 }
 
+@test "--merge-mode human-only judges a repo with no caller as human-only, and says the flag declared it" {
+    repo_set '. * {caller: null, autoMergeAllowed: false}'
+    run_audit --merge-mode human-only
+    [ "$status" -eq 0 ]
+    [ "$(rec .caller.merge_mode.source)" = "flag" ]
+    [ "$(rec .checks.auto_merge.status)" = "na" ]
+    [[ "$(rec .checks.auto_merge.detail)" == "human-only (declared by --merge-mode, no caller yet), so this does not block: "* ]]
+    [ "$(rec '.blockers | index("auto_merge")')" = "null" ]
+}
+
+@test "without --merge-mode the same repo with no caller still blocks" {
+    repo_set '. * {caller: null, autoMergeAllowed: false}'
+    run_audit
+    [ "$(rec .checks.auto_merge.status)" = "fail" ]
+}
+
+@test "--merge-mode never overrides the mode a caller declares" {
+    repo_set '. * {autoMergeAllowed: false}'
+    run_audit --merge-mode human-only
+    [ "$(rec .caller.merge_mode.mode)" = "unattended" ]
+    [ "$(rec .checks.auto_merge.status)" = "fail" ]
+}
+
+@test "the table marks a mode declared by --merge-mode" {
+    repo_set '. * {caller: null}'
+    run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --merge-mode human-only
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"human-only*"* ]]
+    [[ "$output" == *"* merge mode declared by --merge-mode, not read from a caller workflow"* ]]
+}
+
+@test "an unknown --merge-mode exits 2" {
+    run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --merge-mode sometimes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"invalid --merge-mode 'sometimes'"* ]]
+}
+
 @test "a caller workflow that is present and malformed is a blocker" {
     repo_set '.caller.text |= sub("@8143c95d871e96dc12cb448aa1dde9c2abae694e"; "@v1.5")'
     run_audit
@@ -1684,9 +1721,8 @@ EOF
     [ "$output" = "unknown true" ]
 }
 
-@test "a repo the sweep dropped is not accused of failing checks nobody read" {
-    # The placeholder is all nulls and a null boolean is falsy, so every
-    # GraphQL-derived check would otherwise read as a confident failure.
+# An org sweep that lists acme/vanished by name but never returns its node.
+dropped_repo_fixtures() {
     viewer_fixture
     secrets_fixture
     fixture graphql_OrgProbe <<<'{"data":{"organization":{"login":"acme"}}}'
@@ -1700,6 +1736,12 @@ EOF
   "nodes":[{"nameWithOwner":"acme/widgets"},{"nameWithOwner":"acme/vanished"}]}}}}
 EOF
     fixture graphql_DependabotPRs <<<'{"data":{"rateLimit":{"cost":1,"remaining":4999},"search":{"issueCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}'
+}
+
+@test "a repo the sweep dropped is not accused of failing checks nobody read" {
+    # The placeholder is all nulls and a null boolean is falsy, so every
+    # GraphQL-derived check would otherwise read as a confident failure.
+    dropped_repo_fixtures
     run "$SCRIPT" --org acme --out-dir "$OUT" --format jsonl
     [ "$status" -eq 0 ]
     run jq -r 'select(.repo == "acme/vanished")
@@ -1708,6 +1750,14 @@ EOF
     [ "$output" = "unknown,unknown,unknown" ]
     run jq -r 'select(.repo == "acme/vanished") | .blockers | length' "$OUT/repos.jsonl"
     [ "$output" = "0" ]
+}
+
+@test "--merge-mode does not declare a mode for a repo the sweep dropped" {
+    dropped_repo_fixtures
+    run "$SCRIPT" --org acme --out-dir "$OUT" --format jsonl --merge-mode human-only
+    [ "$status" -eq 0 ]
+    run jq -r 'select(.repo == "acme/vanished") | .caller.merge_mode' "$OUT/repos.jsonl"
+    [ "$output" = "null" ]
 }
 
 @test "run.json records what the sweep expected against what it got" {
