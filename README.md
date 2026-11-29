@@ -243,7 +243,7 @@ Each adopted repository's merge mode is in its record, and in the `table`, `csv`
 
 ### Output
 
-`--out-dir` (default `.audit`) always receives `repos.jsonl`, one JSON record per repository, plus a `run.json` describing the run. `--format` selects the rendered views: `table`, `team`, `summary`, `csv` or `jsonl`, and is repeatable. `--from-jsonl` re-renders a previous run's artifact and issues no API call at all.
+`--out-dir` always receives `repos.jsonl`, one JSON record per repository, plus a `run.json` describing the run. `--format` selects the rendered views: `table`, `team`, `summary`, `csv` or `jsonl`, and is repeatable. `--from-jsonl` re-renders a previous run's artifact and issues no API call at all. The default `--out-dir` is `$XDG_STATE_HOME/dependabot-auto-merge/audit` (`~/.local/state/dependabot-auto-merge/audit` when `XDG_STATE_HOME` is unset), so a run never writes into the checkout you start it from.
 
 Filters apply to the views, not the artifact: `--team`, `--status`, `--wave`, `--has-dependabot-config`.
 
