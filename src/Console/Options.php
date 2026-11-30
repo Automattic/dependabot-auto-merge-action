@@ -11,6 +11,9 @@ namespace Automattic\DependabotDirectories\Console;
  */
 final readonly class Options
 {
+    public const FORMAT_TEXT = 'text';
+    public const FORMAT_JSON = 'json';
+
     /**
      * @param list<string> $include
      */
@@ -24,6 +27,7 @@ final readonly class Options
         public array $include = [],
         public ?string $pathsFromFile = null,
         public ?string $existingConfigFile = null,
+        public string $format = self::FORMAT_TEXT,
     ) {
     }
 }
