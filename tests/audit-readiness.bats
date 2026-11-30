@@ -1950,10 +1950,13 @@ EOF
 @test "--status filters the rendered view without changing the artifact" {
     repo_set_many '. * {nameWithOwner: "acme/one"}' \
                   '. * {nameWithOwner: "acme/two", autoMergeAllowed: false}'
-    # acme/one needs its token secret listed, or it reads unknown, not ready.
+    # acme/one needs its token secret and security updates setting, or it
+    # reads unknown, not ready.
     secrets_fixture QUALITYOPS_DEPENDABOT_ALERTS_TOKEN acme/one
+    security_updates_fixture "" acme/one
     run "$SCRIPT" --repo acme/one --repo acme/two --out-dir "$OUT" --format table --status ready
     [ "$status" -eq 0 ]
+    [ "$(jq -r 'select(.repo == "acme/one") | .verdict' "$OUT/repos.jsonl")" = "ready" ]
     [[ $output == *"acme/one"* ]]
     [[ $output != *"acme/two "* ]]
     [ "$(wc -l <"$OUT/repos.jsonl" | tr -d ' ')" -eq 2 ]
