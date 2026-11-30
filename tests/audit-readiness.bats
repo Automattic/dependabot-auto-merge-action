@@ -75,6 +75,16 @@ secrets_fixture() {
     fixture "GET_repos_${key}_actions_organization_secrets_per_page_100" <<<'{"secrets":[]}'
 }
 
+# The Dependabot security updates setting for repo $2, acme/widgets by
+# default. Readable with an admin token only, so tests that want a pass
+# write one. $1 is the response body.
+security_updates_fixture() {
+    local body='{"enabled":true,"paused":false}' key=${2:-acme/widgets}
+    [[ -z ${1:-} ]] || body=$1
+    key=${key//\//_}
+    fixture "GET_repos_${key}_automated_security_fixes" <<<"$body"
+}
+
 # A repo where every check passes. Tests patch this with a jq expression to
 # break exactly one thing, so a failure names its own cause.
 base_node() {
@@ -120,6 +130,7 @@ repo_set() {
     local patch=${1:-.}
     viewer_fixture
     secrets_fixture
+    security_updates_fixture
     base_node | jq --argjson rl '{"cost":1,"remaining":4999,"resetAt":null}' \
         "{data: {rateLimit: \$rl, r_0: ($patch)}}" | fixture graphql_RepoSet
 }
@@ -128,6 +139,7 @@ repo_set() {
 repo_set_many() {
     viewer_fixture
     secrets_fixture
+    security_updates_fixture
     local out i=0 patch
     out=$(jq -n '{data: {rateLimit: {cost: 1, remaining: 4999, resetAt: null}}}')
     for patch in "$@"; do
@@ -283,6 +295,7 @@ rec() {
 @test "a fail outranks an unknown in the verdict" {
     viewer_fixture
     secrets_fixture
+    security_updates_fixture
     base_node | jq '{data: {rateLimit: {cost: 1, remaining: 4999},
                             r_0: (. * {autoMergeAllowed: false,
                                        hasVulnerabilityAlertsEnabled: null})},
@@ -301,6 +314,7 @@ rec() {
     viewer_fixture
     local r
     for r in acme/gone acme/two acme/three; do secrets_fixture "" "$r"; done
+    for r in acme/two acme/three; do security_updates_fixture "" "$r"; done
     for r in acme/two acme/three; do
         fixture "GET_repos_${r//\//_}_actions_organization_secrets_per_page_100" \
             <<<'{"secrets":[{"name":"QUALITYOPS_DEPENDABOT_ALERTS_TOKEN"}]}'
@@ -1936,10 +1950,13 @@ EOF
 @test "--status filters the rendered view without changing the artifact" {
     repo_set_many '. * {nameWithOwner: "acme/one"}' \
                   '. * {nameWithOwner: "acme/two", autoMergeAllowed: false}'
-    # acme/one needs its token secret listed, or it reads unknown, not ready.
+    # acme/one needs its token secret and security updates setting, or it
+    # reads unknown, not ready.
     secrets_fixture QUALITYOPS_DEPENDABOT_ALERTS_TOKEN acme/one
+    security_updates_fixture "" acme/one
     run "$SCRIPT" --repo acme/one --repo acme/two --out-dir "$OUT" --format table --status ready
     [ "$status" -eq 0 ]
+    [ "$(jq -r 'select(.repo == "acme/one") | .verdict' "$OUT/repos.jsonl")" = "ready" ]
     [[ $output == *"acme/one"* ]]
     [[ $output != *"acme/two "* ]]
     [ "$(wc -l <"$OUT/repos.jsonl" | tr -d ' ')" -eq 2 ]
@@ -2100,4 +2117,530 @@ JSON
     [ "$status" -eq 0 ]
     [ "$(rec .checks.dependabot_config.status)" = "fail" ]
     [[ "$(rec .checks.dependabot_config.detail)" == *"services/api/pom.xml"* ]]
+}
+
+# --- Dependabot security updates (QAO-888) -----------------------------------
+
+# Without security updates Dependabot never opens a security PR, so the
+# workflow has nothing to evaluate. The setting is read from
+# repos/{repo}/automated-security-fixes, which answers an admin token only.
+
+@test "security updates enabled passes" {
+    repo_set
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .checks.security_updates.status)" = "pass" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "security updates disabled fails, and bootstrap.sh fixes it" {
+    repo_set
+    security_updates_fixture '{"enabled":false,"paused":false}'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "fail" ]
+    [ "$(rec .verdict)" = "blocked" ]
+    [ "$(rec '.remediation.bootstrap_fixes | index("security_updates") != null')" = "true" ]
+}
+
+@test "security updates paused fails and says so" {
+    repo_set
+    security_updates_fixture '{"enabled":true,"paused":true}'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "fail" ]
+    rec .checks.security_updates.detail | grep -qF -- 'paused'
+}
+
+# Observed on github.a8c.com: a token with push but not admin gets a 404 on
+# every repo, including ones whose security updates are on. A 404 cannot be
+# told apart from "off", so it is unknown, never fail.
+@test "security updates unreadable is unknown, not fail" {
+    repo_set
+    rm -f "$GH_STUB_DIR/GET_repos_acme_widgets_automated_security_fixes"
+    fixture GET_repos_acme_widgets_automated_security_fixes.err <<<'gh: Not Found (HTTP 404)'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "unknown" ]
+    rec .checks.security_updates.detail | grep -qF -- 'admin'
+    [ "$(rec '.blockers | index("security_updates")')" = "null" ]
+}
+
+@test "security updates still count in human-only mode" {
+    repo_set "$(with_input merge-mode human-only)"
+    security_updates_fixture '{"enabled":false,"paused":false}'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "fail" ]
+    [ "$(rec .verdict)" = "blocked" ]
+}
+
+@test "the csv reports security updates" {
+    repo_set
+    run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --format csv
+    [ "$status" -eq 0 ]
+    grep -qF -- 'security_updates' <<<"$output"
+}
+
+# --- lockfiles of other ecosystems (QAO-887) ---------------------------------
+
+# data-science-team on github.a8c.com: pyproject.toml and a 204-package
+# uv.lock. The dependency graph lists pyproject.toml with 0 dependencies and
+# not uv.lock, so its 0 open alerts says nothing about the locked versions.
+
+# A repo with no Dependabot config whose root holds the files in $@.
+root_files() {
+    local entries tree f
+    entries=$(for f in "$@"; do printf '{"name":"%s","type":"blob"}\n' "$f"; done | jq -sc .)
+    tree=$(for f in "$@"; do printf '{"type":"blob","path":"%s"}\n' "$f"; done | jq -sc '{truncated: false, tree: .}')
+    repo_set ". * {depYml: null, depYaml: null} | .root.entries = $entries"
+    fixture GET_repos_acme_widgets_git_trees_main_recursive_1 <<<"$tree"
+}
+
+# The dependency graph's manifest list, one filename per argument.
+dependency_graph() {
+    local f
+    for f in "$@"; do printf '{"filename":"%s"}\n' "$f"; done | jq -sc '
+        {data: {repository: {dependencyGraphManifests: {totalCount: length, nodes: .}}}}' \
+        | fixture graphql_DependencyGraph
+}
+
+@test "a uv.lock is reported as an unsupported ecosystem" {
+    root_files pyproject.toml uv.lock
+    dependency_graph pyproject.toml
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "uv" ]
+    rec '.risks[] | select(.id == "unsupported_ecosystem") | .detail' | grep -qF 'unsupported ecosystem: uv'
+    [ "$(rec .verdict)" != "na" ]
+}
+
+@test "a lockfile the dependency graph does not list makes the alert count untrusted" {
+    root_files pyproject.toml uv.lock
+    dependency_graph pyproject.toml
+    run_audit
+    [ "$(rec .activity.alert_counts_trusted)" = "false" ]
+    [ "$(rec '.ecosystems.unsupported[0].in_dependency_graph')" = "false" ]
+    [ "$(rec .wave.confidence)" = "low" ]
+}
+
+@test "a lockfile the dependency graph lists keeps the alert count trusted" {
+    root_files Gemfile Gemfile.lock
+    dependency_graph Gemfile Gemfile.lock
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "bundler" ]
+    [ "$(rec '.ecosystems.unsupported[0].in_dependency_graph')" = "true" ]
+    [ "$(rec .activity.alert_counts_trusted)" = "true" ]
+}
+
+@test "an unreadable dependency graph makes the alert count untrusted" {
+    root_files go.mod go.sum
+    fixture graphql_DependencyGraph.err <<<'gh: Resource not accessible (HTTP 403)'
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "gomod" ]
+    [ "$(rec '.ecosystems.unsupported[0].in_dependency_graph')" = "null" ]
+    [ "$(rec .activity.alert_counts_trusted)" = "false" ]
+}
+
+@test "a lockfile alone is never na" {
+    root_files poetry.lock
+    dependency_graph
+    run_audit
+    [ "$(rec .verdict)" != "na" ]
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "poetry" ]
+}
+
+@test "every requirements file is read as pip" {
+    root_files requirements.txt requirements-dev.txt
+    dependency_graph requirements.txt
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | map(.lockfile) | join(",")')" = "requirements-dev.txt,requirements.txt" ]
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | unique | join(",")')" = "pip" ]
+    [ "$(rec .activity.alert_counts_trusted)" = "false" ]
+}
+
+@test "a repo with no such lockfile does not read the dependency graph" {
+    repo_set
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | length')" -eq 0 ]
+    [ "$(log_count DependencyGraph)" -eq 0 ]
+    [ "$(rec .activity.alert_counts_trusted)" = "true" ]
+}
+
+# --- owner fallback (QAO-889) --------------------------------------------------
+
+# Repos that grant only an org-wide team have no admin or maintain team to
+# name. The audit then reads CODEOWNERS, and then the teams of recent human
+# committers, and says which one it used.
+
+# CODEOWNERS at path $1 (default .github/CODEOWNERS), its text on stdin.
+codeowners_fixture() {
+    local path=${1:-.github/CODEOWNERS}
+    jq -Rs '{content: @base64, encoding: "base64"}' \
+        | fixture "GET_repos_acme_widgets_contents_${path//[^A-Za-z0-9]/_}"
+}
+
+# Teams in the acme org that exist.
+teams_exist() {
+    local t
+    for t in "$@"; do
+        jq -cn --arg s "$t" '{slug: $s, members_count: 5}' | fixture "GET_orgs_acme_teams_$t"
+    done
+}
+
+# Recent commits, one author login per argument; a login ending in [bot]
+# is a Bot.
+commits_fixture() {
+    printf '%s\n' "$@" | jq -R '{author: {login: ., type: (if endswith("[bot]") then "Bot" else "User" end)}}' \
+        | jq -s . | fixture GET_repos_acme_widgets_commits_per_page_30
+}
+
+# Team memberships for committers, as login=slug:size,slug:size arguments,
+# in the order the committers are first seen.
+committer_teams_fixture() {
+    local arg i=0 out='{"data":{}}' teams
+    for arg in "$@"; do
+        teams=${arg#*=}
+        out=$(jq -c --arg k "u_$i" --arg t "$teams" '
+            .data[$k] = {teams: {nodes: ($t | split(",") | map(select(length > 0) | split(":")
+                                         | {slug: .[0], members: {totalCount: (.[1] | tonumber)}}))}}' <<<"$out")
+        i=$((i + 1))
+    done
+    printf '%s' "$out" | fixture graphql_CommitterTeams
+}
+
+@test "CODEOWNERS names the owner when no team holds admin or maintain" {
+    repo_set
+    codeowners_fixture <<<'* @acme/product'
+    teams_exist product
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .owner.team)" = "product" ]
+    [ "$(rec .owner.source)" = "codeowners" ]
+}
+
+# newspack-subscription-migrations on github.a8c.com: two * rules, the first
+# naming a team that does not exist there.
+@test "a CODEOWNERS team that does not exist is reported, and the last * rule wins" {
+    repo_set
+    codeowners_fixture <<'EOF'
+# Owners
+* @acme/launch-and-infrastructure
+* @acme/product
+EOF
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "product" ]
+    [ "$(rec .owner.source)" = "codeowners" ]
+    [ "$(rec '.owner.codeowners_missing | join(",")')" = "launch-and-infrastructure" ]
+    rec '.risks[] | select(.id == "codeowners_team_missing") | .detail' | grep -qF '@acme/launch-and-infrastructure'
+}
+
+@test "without a * rule the team owning the most paths wins" {
+    repo_set
+    codeowners_fixture <<'EOF'
+/src/ @acme/core
+/docs/ @acme/writers
+/tests/ @acme/core @someone
+EOF
+    teams_exist core writers
+    run_audit
+    [ "$(rec .owner.team)" = "core" ]
+    [ "$(rec .owner.source)" = "codeowners" ]
+}
+
+@test "CODEOWNERS at the root is read when .github has none" {
+    repo_set
+    codeowners_fixture CODEOWNERS <<<'* @acme/product'
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "product" ]
+}
+
+# cmp on github.a8c.com: no CODEOWNERS, and recent commits come from
+# members of a small team, plus org-wide teams everyone belongs to.
+@test "recent committers' team is a lower-confidence candidate" {
+    repo_set
+    commits_fixture alice alice bob 'dependabot[bot]' carol
+    committer_teams_fixture 'alice=ads:8,developer:480' 'bob=ads:8,developer:480' 'carol=developer:480,web:12'
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .owner.team)" = "ads" ]
+    [ "$(rec .owner.source)" = "committers" ]
+    [ "$(rec '.owner.candidates | index("developer")')" = "null" ]
+    [ "$(rec '.owner.candidates | index("web") != null')" = "true" ]
+}
+
+@test "a bot is never counted as a committer" {
+    repo_set
+    commits_fixture 'dependabot[bot]' 'dependabot[bot]' alice
+    committer_teams_fixture 'alice=web:12'
+    run_audit
+    [ "$(rec .owner.team)" = "web" ]
+    grep -F 'CommitterTeams' "$GH_STUB_LOG" | grep -vqF 'dependabot'
+}
+
+@test "CODEOWNERS whose teams all do not exist falls back to committers" {
+    repo_set
+    codeowners_fixture <<<'* @acme/gone'
+    commits_fixture alice
+    committer_teams_fixture 'alice=web:12'
+    run_audit
+    [ "$(rec .owner.team)" = "web" ]
+    [ "$(rec .owner.source)" = "committers" ]
+    [ "$(rec '.owner.codeowners_missing | join(",")')" = "gone" ]
+}
+
+@test "a readable repository team grant wins over CODEOWNERS" {
+    repo_set
+    fixture GET_repos_acme_widgets_teams_per_page_100 <<<'[{"slug":"everyone","permission":"push"},{"slug":"squad","permission":"maintain"}]'
+    codeowners_fixture <<<'* @acme/product'
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "squad" ]
+    [ "$(rec .owner.source)" = "grant" ]
+    [ "$(log_count contents)" -eq 0 ]
+}
+
+@test "with no grant, CODEOWNERS or committers the owner stays unmapped" {
+    repo_set
+    run_audit
+    [ "$(rec .owner.team)" = "null" ]
+    [ "$(rec .owner.source)" = "unmapped" ]
+}
+
+@test "an org sweep that found an owner reads no CODEOWNERS" {
+    org_fixtures
+    team_fixtures '[{"slug":"small","size":3}]' '{}'
+    run "$SCRIPT" --org acme --out-dir "$OUT" --format jsonl --max-team-size 100
+    [ "$(rec .owner.source)" = "team-index" ]
+    [ "$(log_count contents)" -eq 0 ]
+    [ "$(log_count commits)" -eq 0 ]
+}
+
+# --- failing Dependabot PRs (QAO-934) -----------------------------------------
+
+# On github-enterprise-mcp three grouped Dependabot PRs failed the same test
+# for days, one carrying fixes for two critical alerts, and nobody was told.
+# The audit lists open Dependabot PRs whose required checks fail, the alerts
+# each would fix, and groups them by the failing check.
+
+# The activity search, reporting $1 open Dependabot PRs on acme/widgets.
+open_dependabot_prs() {
+    jq -cn --argjson n "$1" '{data: {rateLimit: {cost: 1, remaining: 4999},
+        search: {issueCount: $n, pageInfo: {hasNextPage: false, endCursor: null},
+                 nodes: [range(0; $n) | {repository: {nameWithOwner: "acme/widgets"}}]}}}' \
+        | fixture graphql_DependabotPRs
+}
+
+# One open PR: number, title, body, then failing check names (comma-separated).
+pr_node() {
+    jq -cn --argjson n "$1" --arg t "$2" --arg b "$3" --arg f "$4" '{
+        number: $n, title: $t, url: "https://example.test/pull/\($n)", body: $b,
+        commits: {nodes: [{commit: {statusCheckRollup: {contexts: {nodes: (
+            ($f | split(",") | map(select(length > 0)
+                 | {__typename: "CheckRun", name: ., conclusion: "FAILURE", status: "COMPLETED"}))
+            + [{__typename: "CheckRun", name: "build", conclusion: "SUCCESS", status: "COMPLETED"},
+               {__typename: "StatusContext", context: "ok-status", state: "SUCCESS"}])}}}}]}}'
+}
+
+# One open alert: package, severity, GHSA, and optionally the PR it links to.
+alert_node() {
+    jq -cn --arg p "$1" --arg s "$2" --arg g "$3" --arg pr "${4:-}" '{
+        securityVulnerability: {severity: $s, advisory: {ghsaId: $g}, package: {name: $p}},
+        dependabotUpdate: (if $pr == "" then null else {pullRequest: {number: ($pr | tonumber)}} end)}'
+}
+
+# The DependabotFailures response: PR nodes on line 1 (a JSON array), alert
+# nodes on line 2.
+failures_fixture() {
+    jq -cn --argjson prs "$1" --argjson alerts "$2" '{data: {
+        search: {issueCount: ($prs | length), nodes: $prs},
+        repository: {vulnerabilityAlerts: {totalCount: ($alerts | length), nodes: $alerts}}}}' \
+        | fixture graphql_DependabotFailures
+}
+
+@test "an open Dependabot PR failing a required check is listed with the alerts it fixes" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 29 'Bump the npm_and_yarn group with 3 updates' 'Updates `vitest` from 3.0.0 to 4.0.0
+Updates `zod` from 3.0.0 to 4.0.0' ci)]" \
+        "[$(alert_node vitest CRITICAL GHSA-aaaa-bbbb-cccc), $(alert_node lodash HIGH GHSA-dddd-eeee-ffff)]"
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec '.dependabot_prs.failing | map(.number) | join(",")')" = "29" ]
+    [ "$(rec '.dependabot_prs.failing[0].failing_checks | join(",")')" = "ci" ]
+    [ "$(rec '.dependabot_prs.failing[0].alerts | map(.ghsa) | join(",")')" = "GHSA-aaaa-bbbb-cccc" ]
+    [ "$(rec '.risks[] | select(.id == "dependabot_prs_failing") | .severity')" = "high" ]
+}
+
+@test "a PR failing only a check that is not required is not listed" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 7 'Bump lodash from 4.17.20 to 4.17.21' '' lint)]" '[]'
+    run_audit
+    [ "$(rec '.dependabot_prs.failing | length')" -eq 0 ]
+    [ "$(rec '.risks | map(.id) | index("dependabot_prs_failing")')" = "null" ]
+}
+
+@test "failing PRs are grouped by the check they fail" {
+    repo_set '.defaultBranchRef.rules.nodes[0].parameters.requiredStatusChecks = [{context: "ci"}, {context: "lint"}]'
+    open_dependabot_prs 3
+    failures_fixture "[$(pr_node 25 'Bump a from 1 to 2' '' ci), $(pr_node 26 'Bump b from 1 to 2' '' ci,lint), $(pr_node 31 'Bump c from 1 to 2' '' lint)]" '[]'
+    run_audit
+    [ "$(rec '.dependabot_prs.by_check.ci | join(",")')" = "25,26" ]
+    [ "$(rec '.dependabot_prs.by_check.lint | join(",")')" = "26,31" ]
+    rec '.risks[] | select(.id == "dependabot_prs_failing") | .detail' | grep -qF 'ci (#25, #26)'
+}
+
+@test "an alert linked to the PR by Dependabot counts even when the PR does not name its package" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 128 'Bump serialize-javascript from 6.0.2 to 7.1.4 in the npm-security group' 'Updates `serialize-javascript` from 6.0.2 to 7.1.4' ci)]" \
+        "[$(alert_node qs MODERATE GHSA-1111-2222-3333 128), $(alert_node serialize-javascript HIGH GHSA-4444-5555-6666 126)]"
+    run_audit
+    [ "$(rec '.dependabot_prs.failing[0].alerts | map(.package) | sort | join(",")')" = "qs,serialize-javascript" ]
+}
+
+@test "a title bumping two packages matches alerts on both" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 1450 'Bump basic-ftp and @wordpress/scripts' 'Bumps [basic-ftp](https://example.test) to 5.0.6 and updates ancestor dependency' ci)]" \
+        "[$(alert_node basic-ftp CRITICAL GHSA-7777-8888-9999), $(alert_node @wordpress/scripts LOW GHSA-aaaa-1111-bbbb)]"
+    run_audit
+    [ "$(rec '.dependabot_prs.failing[0].alerts | map(.package) | sort | join(",")')" = "@wordpress/scripts,basic-ftp" ]
+}
+
+@test "a failing PR that fixes no high or critical alert is a medium risk" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 3 'Bump left-pad from 1 to 2' '' ci)]" "[$(alert_node left-pad LOW GHSA-cccc-dddd-eeee)]"
+    run_audit
+    [ "$(rec '.risks[] | select(.id == "dependabot_prs_failing") | .severity')" = "medium" ]
+}
+
+@test "a repo with no open Dependabot PR is not asked about failures" {
+    repo_set
+    open_dependabot_prs 0
+    run_audit
+    [ "$(log_count DependabotFailures)" -eq 0 ]
+    [ "$(rec '.dependabot_prs.failing | length')" -eq 0 ]
+}
+
+@test "unreadable PR checks never change the verdict" {
+    repo_set
+    open_dependabot_prs 2
+    fixture graphql_DependabotFailures.err <<<'gh: Resource not accessible (HTTP 403)'
+    run_audit
+    [ "$(rec .dependabot_prs.status)" = "unknown" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+# videopress has 135 open alerts, and the query reads the first 100.
+@test "a repo with more alerts than one page says its failing PR list is incomplete" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 3 'Bump left-pad from 1 to 2' '' ci)]" "[$(alert_node left-pad LOW GHSA-cccc-dddd-eeee)]"
+    jq '.data.repository.vulnerabilityAlerts.totalCount = 135' "$GH_STUB_DIR/graphql_DependabotFailures" >"$BATS_TEST_TMPDIR/f" &&
+        mv "$BATS_TEST_TMPDIR/f" "$GH_STUB_DIR/graphql_DependabotFailures"
+    run_audit
+    [ "$(rec .dependabot_prs.complete)" = "false" ]
+}
+
+# --- failed Dependabot update runs (QAO-935) ----------------------------------
+
+# On github.a8c.com Dependabot runs each update as an Actions run with event
+# dynamic and path dynamic/dependabot/dependabot-updates, read from
+# repos/{repo}/actions/runs?event=dynamic. adflow's run 194545 is one: its
+# Docker update failed because the runner could not reach Docker Hub, so no
+# PR ever opened.
+
+# Dynamic runs, each argument name|conclusion|days-ago|id.
+update_runs_fixture() {
+    printf '%s\n' "$@" | jq -R 'split("|") | {
+        id: (.[3] | tonumber), name: .[0], conclusion: .[1], status: "completed",
+        event: "dynamic", path: "dynamic/dependabot/dependabot-updates",
+        html_url: "https://example.test/actions/runs/\(.[3])",
+        created_at: (now - ((.[2] | tonumber) * 86400) | todate)}' \
+        | jq -s '{total_count: length, workflow_runs: .}' \
+        | fixture GET_repos_acme_widgets_actions_runs_event_dynamic_per_page_100
+}
+
+@test "a Dependabot update run that failed in the last 14 days is flagged" {
+    repo_set
+    update_runs_fixture 'docker in /build - Update #969|failure|1|197299' \
+        'github_actions in /. - Update #970|success|1|197300' \
+        'docker in /build - Update #935|failure|3|194545'
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec '.update_runs.failed | map(.job) | join(",")')" = "docker in /build" ]
+    [ "$(rec '.update_runs.failed[0].failures')" -eq 2 ]
+    [ "$(rec '.update_runs.failed[0].latest_conclusion')" = "failure" ]
+    [ "$(rec '.update_runs.failed[0].latest_run')" = "https://example.test/actions/runs/197299" ]
+    [ "$(rec '.risks[] | select(.id == "dependabot_update_runs_failing") | .severity')" = "high" ]
+    rec '.risks[] | select(.id == "dependabot_update_runs_failing") | .detail' | grep -qF 'docker in /build'
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "a failure older than 14 days is not flagged" {
+    repo_set
+    update_runs_fixture 'go_modules in /. - Update #830|failure|20|187289'
+    run_audit
+    [ "$(rec '.update_runs.failed | length')" -eq 0 ]
+    [ "$(rec '.risks | map(.id) | index("dependabot_update_runs_failing")')" = "null" ]
+}
+
+@test "a job that failed and then succeeded is flagged at medium" {
+    repo_set
+    update_runs_fixture 'npm_and_yarn in / - Update #12|success|1|12' 'npm_and_yarn in / - Update #11|failure|4|11'
+    run_audit
+    [ "$(rec '.update_runs.failed[0].latest_conclusion')" = "success" ]
+    [ "$(rec '.risks[] | select(.id == "dependabot_update_runs_failing") | .severity')" = "medium" ]
+}
+
+# A security update job names its packages, and on github-enterprise-mcp
+# that list changed on every run. Grouped by full name, one failing npm job
+# read as seven jobs failing once each.
+@test "security update jobs are grouped by ecosystem and directory" {
+    repo_set
+    update_runs_fixture 'go_modules in /. for golang.org/x/crypto - Update #830|failure|2|1' \
+        'go_modules in /. for github.com/go-chi/chi/v5 - Update #831|failure|2|2' \
+        'npm_and_yarn in /. for hono, hono, vite - Update #12|failure|1|3' \
+        'npm_and_yarn in /. for hono, vite - Update #13|failure|0|4'
+    run_audit
+    [ "$(rec '.update_runs.failed | map(.job) | join(",")')" = "go_modules in /.,npm_and_yarn in /." ]
+    [ "$(rec '.update_runs.failed | map(.failures) | join(",")')" = "2,2" ]
+    [ "$(rec '.update_runs.failed[1].latest_run')" = "https://example.test/actions/runs/4" ]
+}
+
+@test "other dynamic runs are not Dependabot update runs" {
+    repo_set
+    jq -n '{total_count: 1, workflow_runs: [{id: 5, name: "CodeQL", conclusion: "failure", event: "dynamic",
+             path: "dynamic/github-code-scanning/codeql", html_url: "x", created_at: (now | todate)}]}' \
+        | fixture GET_repos_acme_widgets_actions_runs_event_dynamic_per_page_100
+    run_audit
+    [ "$(rec '.update_runs.failed | length')" -eq 0 ]
+}
+
+@test "unreadable update runs are unknown and change nothing" {
+    repo_set
+    fixture GET_repos_acme_widgets_actions_runs_event_dynamic_per_page_100.err <<<'gh: Not Found (HTTP 404)'
+    run_audit
+    [ "$(rec .update_runs.status)" = "unknown" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+# A CODEOWNERS entry becomes part of an API path. gh api expands {owner} and
+# {repo} there, and ../ would leave the teams endpoint, so an entry outside
+# GitHub's team name characters is never looked up.
+@test "a CODEOWNERS team outside GitHub's name characters never reaches an API path" {
+    repo_set
+    codeowners_fixture <<'EOF'
+* @acme/../../repos/acme/secret
+* @{owner}/{repo}
+* @acme/product
+EOF
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "product" ]
+    [ "$(grep -cF -- 'teams/..' "$GH_STUB_LOG" || true)" -eq 0 ]
+    [ "$(grep -cF -- 'orgs/{owner}' "$GH_STUB_LOG" || true)" -eq 0 ]
+    [ "$(grep -cF -- 'orgs/acme/teams/product' "$GH_STUB_LOG" || true)" -eq 1 ]
+    [ "$(rec '.owner.codeowners_missing | length')" -eq 0 ]
 }

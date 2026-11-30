@@ -42,6 +42,7 @@ EOF
     fixture GET_repos_acme_widgets_labels_auto_merge_pending <<<'{"color":"e4e669","description":"Passed all gates; ready to merge after the age gate"}'
     fixture GET_repos_acme_widgets_labels_sirt_review_required <<<'{"color":"d93f0b","description":"Requires human security review"}'
     fixture GET_repos_acme_widgets_vulnerability_alerts </dev/null
+    fixture GET_repos_acme_widgets_automated_security_fixes <<<'{"enabled":true,"paused":false}'
 }
 
 mutation_count() {
@@ -168,12 +169,14 @@ EOF
     fixture POST_repos_acme_widgets_rulesets </dev/null
     fixture POST_repos_acme_widgets_labels </dev/null
     fixture PUT_repos_acme_widgets_vulnerability_alerts </dev/null
+    fixture PUT_repos_acme_widgets_automated_security_fixes </dev/null
     run "$SCRIPT" acme/widgets --required-check ci
     [ "$status" -eq 0 ]
     [[ $output == *"0 failed"* ]]
     grep -q -- '-X PATCH repos/acme/widgets ' "$GH_STUB_LOG"
     grep -q -- '-X POST repos/acme/widgets/rulesets' "$GH_STUB_LOG"
     grep -q -- '-X PUT repos/acme/widgets/vulnerability-alerts' "$GH_STUB_LOG"
+    grep -q -- '-X PUT repos/acme/widgets/automated-security-fixes' "$GH_STUB_LOG"
     [ "$(grep -c -- '-X POST repos/acme/widgets/labels' "$GH_STUB_LOG")" -eq 3 ]
 }
 
@@ -263,6 +266,7 @@ EOF
     fixture POST_repos_acme_widgets_rulesets </dev/null
     fixture POST_repos_acme_widgets_labels </dev/null
     fixture PUT_repos_acme_widgets_vulnerability_alerts </dev/null
+    fixture PUT_repos_acme_widgets_automated_security_fixes </dev/null
     run "$SCRIPT" acme/widgets --required-check ci
     [ "$status" -eq 0 ]
     [[ $output == *"0 failed"* ]]
@@ -308,4 +312,66 @@ EOF
     [ "$status" -eq 2 ]
     [[ $output == *"resolved to 'acme/widgets'"* ]]
     [ "$(mutation_count)" -eq 0 ]
+}
+
+# --- Dependabot security updates (QAO-888) -----------------------------------
+
+@test "security updates already enabled changes nothing" {
+    configured_repo_fixtures
+    run "$SCRIPT" acme/widgets
+    [ "$status" -eq 0 ]
+    grep -qF -- 'dependabot security updates: already enabled' <<<"$output"
+    [ "$(mutation_count)" -eq 0 ]
+}
+
+@test "security updates disabled are enabled with a PUT" {
+    configured_repo_fixtures
+    fixture GET_repos_acme_widgets_automated_security_fixes <<<'{"enabled":false,"paused":false}'
+    fixture PUT_repos_acme_widgets_automated_security_fixes </dev/null
+    run "$SCRIPT" acme/widgets
+    [ "$status" -eq 0 ]
+    grep -q -- '-X PUT repos/acme/widgets/automated-security-fixes' "$GH_STUB_LOG"
+    grep -qF -- 'dependabot security updates: enable' <<<"$output"
+}
+
+@test "security updates paused are re-enabled with a PUT" {
+    configured_repo_fixtures
+    fixture GET_repos_acme_widgets_automated_security_fixes <<<'{"enabled":true,"paused":true}'
+    fixture PUT_repos_acme_widgets_automated_security_fixes </dev/null
+    run "$SCRIPT" acme/widgets
+    [ "$status" -eq 0 ]
+    grep -q -- '-X PUT repos/acme/widgets/automated-security-fixes' "$GH_STUB_LOG"
+}
+
+@test "--dry-run reports the security updates change without making it" {
+    fresh_repo_fixtures
+    run "$SCRIPT" acme/widgets --dry-run
+    [ "$status" -eq 0 ]
+    grep -qF -- 'dependabot security updates: enable (dry-run)' <<<"$output"
+    [ "$(mutation_count)" -eq 0 ]
+}
+
+# Security updates need vulnerability alerts, so the step runs after them.
+@test "security updates are enabled after vulnerability alerts" {
+    fresh_repo_fixtures
+    fixture PATCH_repos_acme_widgets </dev/null
+    fixture POST_repos_acme_widgets_labels </dev/null
+    fixture PUT_repos_acme_widgets_vulnerability_alerts </dev/null
+    fixture PUT_repos_acme_widgets_automated_security_fixes </dev/null
+    run "$SCRIPT" acme/widgets
+    [ "$status" -eq 0 ]
+    alerts=$(grep -n -- '-X PUT repos/acme/widgets/vulnerability-alerts' "$GH_STUB_LOG" | cut -d: -f1)
+    updates=$(grep -n -- '-X PUT repos/acme/widgets/automated-security-fixes' "$GH_STUB_LOG" | cut -d: -f1)
+    [ -n "$alerts" ] && [ -n "$updates" ]
+    [ "$alerts" -lt "$updates" ]
+}
+
+@test "a failed security updates PUT is named in the failed steps" {
+    configured_repo_fixtures
+    fixture GET_repos_acme_widgets_automated_security_fixes <<<'{"enabled":false,"paused":false}'
+    fixture PUT_repos_acme_widgets_automated_security_fixes.err <<<'gh: Must have admin rights to Repository. (HTTP 403)'
+    run "$SCRIPT" acme/widgets
+    [ "$status" -eq 1 ]
+    grep -qF -- 'Failed steps: security-updates' <<<"$output"
+    grep -qF -- 'HTTP 403' <<<"$output"
 }

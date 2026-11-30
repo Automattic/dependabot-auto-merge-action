@@ -84,7 +84,7 @@ The same caller works unchanged. A `uses:` line resolves on the host the caller 
 
 ### 2. Bootstrap the repo prerequisites
 
-[`scripts/bootstrap.sh`](scripts/bootstrap.sh) configures everything else the workflow needs — auto-merge allowed, a required status check on the default branch, the three labels, and Dependabot vulnerability alerts. It also checks that the GitHub Actions app may push to the default branch, but only reports on it, since it never changes existing branch protection. Every step is idempotent: re-runs are safe and report what is already correct.
+[`scripts/bootstrap.sh`](scripts/bootstrap.sh) configures everything else the workflow needs — auto-merge allowed, a required status check on the default branch, the three labels, Dependabot vulnerability alerts and Dependabot security updates. It also checks that the GitHub Actions app may push to the default branch, but only reports on it, since it never changes existing branch protection. Every step is idempotent: re-runs are safe and report what is already correct.
 
 ```bash
 ./scripts/bootstrap.sh owner/repo --required-check "your-check-name" --dry-run
@@ -99,7 +99,7 @@ A fine-grained PAT needs the repo role **admin**, plus:
 
 | Permission | Level | Used for |
 |------------|-------|----------|
-| Administration | Read & write | Auto-merge setting, rulesets, vulnerability alerts |
+| Administration | Read & write | Auto-merge setting, rulesets, vulnerability alerts, security updates |
 | Contents | Read & write | Reading merge-related settings such as `allow_auto_merge` |
 | Issues | Read & write | Labels |
 | Metadata | Read | Implied by the above |
@@ -108,7 +108,7 @@ A GitHub App installation token (`GH_TOKEN=ghs_...`) carries no repo role. GitHu
 
 | Permission | Level | Used for |
 |------------|-------|----------|
-| Administration | Read & write | Auto-merge setting, rulesets, vulnerability alerts |
+| Administration | Read & write | Auto-merge setting, rulesets, vulnerability alerts, security updates |
 | Contents | Read & write | Reading merge-related settings such as `allow_auto_merge` |
 | Pull requests | Read & write | Labels, confirmed sufficient in production; Issues was not granted |
 | Metadata | Read | Implied by the above |
@@ -201,6 +201,8 @@ Prefer a **ruleset** (Settings → Rules → Rulesets). The preflight job verifi
 
 Dependabot vulnerability alerts must also be enabled (**Settings → Advanced Security**). Gate 1 reads them through the Dependabot alerts API. fetch-metadata's own alert lookup is left off, because it can match a dismissed alert and its match skips the open and applicability checks.
 
+Dependabot security updates must be enabled too, on the same settings page. They are what open a security PR, and turning alerts on does not turn them on. With them off, a repository collects alerts and Dependabot never opens a PR for the workflow to evaluate.
+
 ## Auditing readiness across an organisation
 
 [`scripts/audit-readiness.sh`](scripts/audit-readiness.sh) reports which repositories are ready for this workflow and what each one is missing. It is the read-only inverse of `bootstrap.sh`: it never issues a non-GET request, so it is safe to hand to anyone who wants to check their own repositories before agreeing to anything.
@@ -221,7 +223,7 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 | `pass` | configured |
 | `fail` | positively observed as not configured |
 | `unknown` | your token cannot see it |
-| `na` | the repo has no dependency manifest Dependabot reads (npm, Composer, Maven, Gradle, pip, Bundler, Go, Cargo, NuGet, Hex, Pub or Swift) and no open alert, so the check cannot apply |
+| `na` | the repo has no dependency manifest Dependabot reads (npm, Composer, Maven, Gradle, pip, Bundler, Go, Cargo, NuGet, Hex, Pub or Swift), no lockfile from the list below and no open alert, so the check cannot apply |
 
 **`unknown` is not `fail`.** Several of the settings this audit reads are only visible to a token with write or admin access. A repo you cannot fully see is reported `unknown`, never as broken. A repo is `ready` only when nothing failed and nothing is unknown.
 
@@ -231,15 +233,22 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 2. The default branch has at least one named required status check. A rule that turns status checks on but names none fails, as it does in bootstrap and preflight. Rulesets come first and classic branch protection is the fallback, so a repo the audit calls `ready` is one preflight will not fail.
 3. The three labels exist, compared case-insensitively because the Actions runtime is.
 4. Dependabot vulnerability alerts are enabled.
-5. `.github/dependabot.yml` exists. A `.github/dependabot.yaml` is a failure, because Dependabot only reads `.yml`.
-6. The caller workflow is present and well formed: a `pull_request_target` trigger, a `schedule` trigger unless the repository is `human-only`, a `merge-mode` the workflow accepts, `labeled` in `types`, a commit SHA rather than a tag, and `pull-requests: write`, `contents: write` and `statuses: write` in both the workflow-level and job-level blocks. A leftover `security-events: read` is allowed but not needed.
-7. The repo allows the merge method the workflow will use: the caller's `merge-method`, or squash when it passes none. For a repo that has not adopted yet, `--merge-method` sets the method to check. Nothing else catches this, and a repo with squash disabled passes preflight and then fails at `gh pr merge --squash`.
-8. Classic branch protection does not restrict who can push to the default branch, or allows the GitHub Actions app when it does.
-9. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
+5. Dependabot security updates are enabled and not paused. Only an admin token can read this setting. Any other token gets a 404 whether it is on or off, so the check reports `unknown` rather than `fail`.
+6. `.github/dependabot.yml` exists. A `.github/dependabot.yaml` is a failure, because Dependabot only reads `.yml`.
+7. The caller workflow is present and well formed: a `pull_request_target` trigger, a `schedule` trigger unless the repository is `human-only`, a `merge-mode` the workflow accepts, `labeled` in `types`, a commit SHA rather than a tag, and `pull-requests: write`, `contents: write` and `statuses: write` in both the workflow-level and job-level blocks. A leftover `security-events: read` is allowed but not needed.
+8. The repo allows the merge method the workflow will use: the caller's `merge-method`, or squash when it passes none. For a repo that has not adopted yet, `--merge-method` sets the method to check. Nothing else catches this, and a repo with squash disabled passes preflight and then fails at `gh pr merge --squash`.
+9. Classic branch protection does not restrict who can push to the default branch, or allows the GitHub Actions app when it does.
+10. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
 
 It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, and a caller with neither `review-team` nor `review-users`.
 
-Each adopted repository's merge mode is in its record, and in the `table`, `csv` and `summary` views. A caller with no `schedule` trigger and no `merge-mode` counts as `human-only`. For a `human-only` repository, the checks that only the scheduled merge needs (checks 1, 2, 7 and 8) report `na` rather than `fail`, keeping their detail, and the approval and restricted-update risks are dropped, since a person merges each PR.
+For a repository with open Dependabot PRs, the audit reads the checks on each one and lists those failing a required check under `dependabot_prs.failing`, with the open alerts each PR would fix. An alert counts when Dependabot linked it to the PR, or when the PR's title or body says it updates the alert's package, since a grouped version update fixes alerts without being linked to them. `dependabot_prs.by_check` groups the PRs by failing check. The same check failing on every PR points at the repository rather than any one dependency. When the default branch names no required check, every failing check counts and `required_known` is false. The audit reads the first 50 PRs and the first 100 open alerts, and `complete` is false when there are more. Any such PR is reported as the `dependabot_prs_failing` risk, `high` when it would fix a high or critical alert.
+
+Dependabot runs each update job as an Actions run with event `dynamic`. The audit reads the last 14 days of them from `repos/{repo}/actions/runs?event=dynamic`, groups them by ecosystem and directory, and lists each group with a failed run under `update_runs.failed`. A failed job opens no PR, so an ecosystem whose registry the Dependabot runner cannot reach collects alerts and never gets a fix. Any such group is reported as the `dependabot_update_runs_failing` risk, `high` while its latest run still fails.
+
+A root lockfile of an ecosystem the workflow does not cover (`uv.lock`, `poetry.lock`, `requirements*.txt`, `Gemfile.lock` or `go.sum`) is reported as a risk, `unsupported ecosystem: <name>`, and listed under `ecosystems.unsupported`. Such a repo is never `na`. The audit asks the dependency graph whether it lists each of these lockfiles. When it does not, or cannot be read, `alert_counts_trusted` is false, because Dependabot raises no alert for a package the dependency graph has not indexed and an alert count of 0 means nothing.
+
+Each adopted repository's merge mode is in its record, and in the `table`, `csv` and `summary` views. A caller with no `schedule` trigger and no `merge-mode` counts as `human-only`. For a `human-only` repository, the checks that only the scheduled merge needs (checks 1, 2, 8 and 9) report `na` rather than `fail`, keeping their detail, and the approval and restricted-update risks are dropped, since a person merges each PR.
 
 A repository that has not adopted yet has no caller to read a mode from, so it is judged as `unattended`. To plan its rollout as `human-only`, pass `--merge-mode human-only`. The flag applies only to repositories with no caller workflow, and never overrides a caller's own mode. Its record shows `merge_mode.source` as `flag`, each `na` detail says the mode was declared by the flag, and the table marks the mode with `*`.
 
@@ -254,6 +263,14 @@ The run exits 1 when it cannot vouch for its own coverage: the rate brake trippe
 ### Team ownership
 
 With `--org`, the audit guesses an owning team for each repository: the smallest team holding admin or maintain, after dropping bot teams by name and org-wide teams by size (`--max-team-size`, default 25% of the in-scope repositories). Use `--explain-owners` to see why each team was kept or dropped, and [`scripts/audit-team-overrides.tsv`](scripts/audit-team-overrides.tsv) to correct the cases it gets wrong. A repository the heuristic cannot place is reported as unassigned, never guessed.
+
+When no team holds admin or maintain, as on a repository that grants only an org-wide team, the audit falls back in order, and `owner.source` says which answer it used:
+
+- **`grant`.** With `--repo`, the repository's own team list, which needs an admin token. An `--org` run has already read every grant from the team index.
+- **`codeowners`.** The team that owns `*` in `CODEOWNERS` (`.github/`, the root, then `docs/`, the first one found), taking the last `*` rule as GitHub does. Without a `*` rule, the team that owns the most rules.
+- **`committers`.** The team whose members wrote most of the last 30 commits, leaving out bots and teams of more than 25 members. This is a guess from activity, not a grant, and `owner.candidates` lists the next two.
+
+A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missing` and reported as the `codeowners_team_missing` risk, since GitHub silently requests no review from it. A secret team you are not in looks the same as a missing one.
 
 
 ## Inputs

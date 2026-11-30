@@ -33,8 +33,8 @@ Every check reports one of four states:
   pass      configured
   fail      positively observed as not configured
   unknown   your token cannot see it — NOT the same as fail
-  na        the repo has no dependency manifest Dependabot reads and no open alert,
-            so the check cannot apply
+  na        the repo has no dependency manifest Dependabot reads, no lockfile
+            of another ecosystem and no open alert, so the check cannot apply
 
 A repo is `ready` only when nothing failed and nothing is unknown.
 
@@ -362,6 +362,49 @@ query TeamRepos($org: String!, $slug: String!, $endCursor: String) {
       repositories(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         edges { permission node { nameWithOwner } }
+      }
+    }
+  }
+}
+EOF
+}
+
+# The manifests the dependency graph has indexed. A lockfile missing from it
+# raises no alerts, so an alert count of 0 says nothing about it.
+query_dependency_graph() {
+    cat <<'EOF'
+query DependencyGraph($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    dependencyGraphManifests(first: 100) { totalCount nodes { filename } }
+  }
+}
+EOF
+}
+
+# A repo's open Dependabot PRs with the checks on each head commit, and its
+# open alerts with the PR Dependabot linked to each, if any.
+query_dependabot_failures() {
+    cat <<'EOF'
+query DependabotFailures($q: String!, $owner: String!, $name: String!) {
+  search(query: $q, type: ISSUE, first: 50) {
+    issueCount
+    nodes {
+      ... on PullRequest {
+        number title url body
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+          __typename
+          ... on CheckRun { name conclusion status }
+          ... on StatusContext { context state }
+        } } } } } }
+      }
+    }
+  }
+  repository(owner: $owner, name: $name) {
+    vulnerabilityAlerts(states: OPEN, first: 100) {
+      totalCount
+      nodes {
+        securityVulnerability { severity advisory { ghsaId } package { name } }
+        dependabotUpdate { pullRequest { number } }
       }
     }
   }
@@ -874,10 +917,136 @@ phase_activity() {
 # bootstrap's, so the audit's verdict can never contradict the job it exists
 # to predict.
 
+# The teams of the committers on stdin, one "login<TAB>commits" per line,
+# as a GraphQL document. userLogins narrows to teams holding every login
+# given, so each committer gets an alias of its own.
+query_committer_teams() {
+    local org=$1 i=0 login="" count=""
+    printf 'query CommitterTeams {\n'
+    while IFS=$'\t' read -r login count; do
+        [[ -n $login ]] || continue
+        printf '  u_%d: organization(login: %s) { teams(first: 100, userLogins: [%s]) { nodes { slug members { totalCount } } } }\n' \
+            "$i" "$(gql_str "$org")" "$(gql_str "$login")"
+        i=$((i + 1))
+    done
+    printf '}\n'
+}
+
+# An owner for repository $1 when the team index named none, as a JSON
+# object, or nothing. Tried in order, each labelled in .source:
+#   grant       a team with admin or maintain on the repo (--repo mode only;
+#               an org run already read every grant from the team index)
+#   codeowners  the team owning * in CODEOWNERS (the last * rule, as GitHub
+#               reads it), or else the team owning the most rules
+#   committers  the small team whose members wrote most of the last 30
+#               commits, a guess rather than a grant
+# A CODEOWNERS team the org does not have is listed in codeowners_missing
+# whatever the outcome, since it silently drops review requests.
+owner_fallback() {
+    # Every local starts set. Bash 4 and later treat a bare `local x` as
+    # unbound under set -u, though the bash 3.2 that macOS ships does not.
+    local repo=$1 out="" text="" path="" pick="" missing="[]" exists="[]" ref="" slug="" org=""
+    if [[ -z $ORG ]] && out=$(api_rest "repos/$repo/teams?per_page=100"); then
+        pick=$(jq -c --arg ex " $EXCLUDE_TEAMS " '
+            [.[] | select(.permission == "admin" or .permission == "maintain")
+                 | select(.slug as $s | $ex | contains(" " + $s + " ") | not)]
+            | sort_by((if .permission == "admin" then 0 else 1 end), .slug)
+            | select(length > 0)
+            | {team: .[0].slug, permission: (.[0].permission | ascii_upcase),
+               candidates: map(.slug), source: "grant"}' <<<"$out" 2>/dev/null)
+        if [[ -n $pick ]]; then
+            printf '%s\n' "$pick"
+            return 0
+        fi
+    fi
+
+    # GitHub reads the first of these that exists.
+    for path in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+        if out=$(api_rest "repos/$repo/contents/$path"); then
+            text=$(jq -r '.content | gsub("\\s"; "") | @base64d' <<<"$out" 2>/dev/null) || text=""
+            break
+        fi
+    done
+
+    if [[ -n $text ]]; then
+        local rules=""
+        # One {pattern, teams} per rule, comments dropped, teams as org/slug.
+        # A team becomes part of an API path, so only GitHub's own name
+        # characters pass: gh api expands {owner} and {repo} in a path, and
+        # ../ would leave the teams endpoint.
+        rules=$(jq -Rsc '
+            split("\n")
+            | map(sub("(^|\\s)#.*$"; "") | [splits("\\s+")] | map(select(length > 0)))
+            | map(select(length > 1)
+                  | {pattern: .[0],
+                     teams: (.[1:] | map(select(test("^@[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$"))
+                                         | select(test("/\\.\\.?$") | not)
+                                         | ltrimstr("@")))})' <<<"$text")
+        while read -r ref; do
+            [[ -n $ref ]] || continue
+            org=${ref%%/*}
+            slug=${ref#*/}
+            if api_rest "orgs/$org/teams/$slug" >/dev/null; then
+                exists=$(jq -c --arg t "$ref" '. + [$t]' <<<"$exists")
+            elif api_err_matches 'HTTP 404'; then
+                missing=$(jq -c --arg t "$ref" '. + [$t]' <<<"$missing")
+            fi
+        done < <(jq -r '[.[].teams[]] | unique | .[]' <<<"$rules")
+
+        pick=$(jq -c --argjson ok "$exists" --argjson missing "$missing" --arg path "$path" '
+            map(.teams |= map(select(. as $t | $ok | index($t))))
+            | (map(select(.pattern == "*" and (.teams | length) > 0)) | last | .teams[0]) as $star
+            | ([.[].teams[]] | group_by(.) | map({t: .[0], n: length}) | sort_by(-.n, .t)) as $ranked
+            | ($star // $ranked[0].t) as $team
+            | select($team != null)
+            | {team: ($team | sub("^[^/]+/"; "")), permission: null,
+               candidates: ($ranked | map(.t | sub("^[^/]+/"; ""))),
+               source: "codeowners", codeowners_path: $path,
+               codeowners_missing: ($missing | map(sub("^[^/]+/"; "")))}' <<<"$rules" 2>/dev/null)
+        if [[ -n $pick ]]; then
+            printf '%s\n' "$pick"
+            return 0
+        fi
+    fi
+
+    local committers="" doc=""
+    if out=$(api_rest "repos/$repo/commits?per_page=30") &&
+        committers=$(jq -r '
+            [.[] | .author | select(. != null and .type == "User" and (.login | endswith("[bot]") | not)) | .login]
+            | reduce .[] as $l ([]; if any(.[0] == $l) then map(if .[0] == $l then [.[0], .[1] + 1] else . end) else . + [[$l, 1]] end)
+            | .[] | @tsv' <<<"$out" 2>/dev/null) &&
+        [[ -n $committers ]]; then
+        doc=$(query_committer_teams "${repo%%/*}" <<<"$committers")
+        if out=$(api graphql -f query="$doc"); then
+            pick=$(jq -c --arg counts "$committers" --arg ex " $EXCLUDE_TEAMS " --argjson max "$COMMITTER_TEAM_MAX_MEMBERS" '
+                ($counts | split("\n") | map(select(length > 0) | split("\t") | .[1] | tonumber)) as $c
+                | [range(0; $c | length) as $i
+                   | (.data["u_\($i)"].teams.nodes // [])[]
+                   | select(.members.totalCount <= $max)
+                   | select(.slug as $s | $ex | contains(" " + $s + " ") | not)
+                   | {slug, size: .members.totalCount, n: $c[$i]}]
+                | group_by(.slug)
+                | map({slug: .[0].slug, size: .[0].size, score: (map(.n) | add)})
+                | sort_by(-.score, .size, .slug)
+                | select(length > 0)
+                | {team: .[0].slug, permission: null, candidates: (.[0:3] | map(.slug)),
+                   source: "committers"}' <<<"$out" 2>/dev/null)
+        fi
+    fi
+
+    if [[ -n $pick ]]; then
+        jq -c --argjson missing "$missing" '. + {codeowners_missing: ($missing | map(sub("^[^/]+/"; "")))}' <<<"$pick"
+    elif [[ $missing != "[]" ]]; then
+        jq -cn --argjson missing "$missing" '{team: null, source: "unmapped", candidates: [],
+                                              codeowners_missing: ($missing | map(sub("^[^/]+/"; "")))}'
+    fi
+}
+
 probe_repo() {
     local repo=$1 node branch enc out summary
     local checks_status="" checks_detail="" config_status="" config_detail="" manifest_count=""
     local token_status="" token_detail=""
+    local sec_status="" sec_detail="" graph="" owner="" prs="" runs=""
 
     node=$(jq -c --arg r "$repo" 'select(.nameWithOwner == $r)' "$AUDIT_WORK/nodes.jsonl" | head -1)
     if [[ -z $node ]]; then
@@ -995,6 +1164,140 @@ probe_repo() {
         fi
     fi
 
+    # --- who owns it, when no team index named anyone? -----------------------
+    if ! jq -e --arg r "$repo" 'has($r)' "$WORK/teams.json" >/dev/null 2>&1; then
+        owner=$(owner_fallback "$repo")
+    fi
+
+    # --- open Dependabot PRs that fail their checks ---------------------------
+    #
+    # Only for a repo the activity search found open Dependabot PRs on. Each
+    # PR keeps the checks failing on its head commit and the open alerts it
+    # would fix: the ones Dependabot linked to it, and the ones on a package
+    # its title or body says it updates. A grouped version update fixes
+    # alerts without being linked to them. Which failing checks are required
+    # is decided in assemble, where the required contexts are known.
+    if [[ $(jq -r --arg r "$repo" '.[$r] // 0' "$WORK/activity.json" 2>/dev/null) != 0 ]]; then
+        if out=$(api graphql -f query="$(query_dependabot_failures)" \
+                -f q="repo:$repo is:pr is:open author:app/dependabot" \
+                -f owner="${repo%%/*}" -f name="${repo#*/}") &&
+            prs=$(jq -c '
+                def updated_packages:
+                    [ (.title | capture("[Bb]ump (?<p>.+?)( from | in |$)")? | .p
+                         | select(startswith("the ") | not) | splits(", | and ")),
+                      (.body // "" | scan("Bumps \\[([^\\]]+)\\]") | .[0]),
+                      (.body // "" | scan("Updates `([^`]+)`") | .[0]) ]
+                    | map(select(length > 0)) | unique;
+                (.data.repository.vulnerabilityAlerts) as $va
+                | {status: "ok",
+                   complete: ((.data.search.issueCount <= (.data.search.nodes | length))
+                              and ($va.totalCount <= ($va.nodes | length))),
+                   prs: [.data.search.nodes[]
+                         | select(.number != null)
+                         | . as $pr
+                         | updated_packages as $pkgs
+                         | {number, title, url,
+                            failing: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [] | .[]
+                                       | select((.conclusion // .state // "")
+                                                | IN("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"))
+                                       | .name // .context] | unique),
+                            alerts: ([$va.nodes[]
+                                      | select(.dependabotUpdate.pullRequest.number == $pr.number
+                                               or (.securityVulnerability.package.name as $n | $pkgs | index($n)))
+                                      | {ghsa: .securityVulnerability.advisory.ghsaId,
+                                         severity: .securityVulnerability.severity,
+                                         package: .securityVulnerability.package.name}]
+                                     | unique_by(.ghsa, .package))}
+                         | select((.failing | length) > 0)]}' <<<"$out" 2>/dev/null) &&
+            [[ -n $prs ]]; then
+            :
+        else
+            prs='{"status":"unknown"}'
+        fi
+    fi
+
+    # --- did Dependabot's own update runs fail? -------------------------------
+    #
+    # Dependabot runs each update job as an Actions run with event dynamic
+    # and path dynamic/dependabot/dependabot-updates. A job that fails opens
+    # no PR, so an ecosystem whose registry the runner cannot reach gets
+    # alerts and never a fix. adflow's Docker and Go jobs on github.a8c.com
+    # failed that way. Runs are grouped by ecosystem and directory, the run
+    # name without its " - Update #N" suffix or the " for <packages>" a
+    # security update adds, over the last UPDATE_RUN_DAYS days.
+    if out=$(api_rest "repos/$repo/actions/runs?event=dynamic&per_page=100"); then
+        runs=$(jq -c --argjson days "$UPDATE_RUN_DAYS" '
+            (now - $days * 86400) as $since
+            # The page holds every dynamic run, so it is complete only when it
+            # is short or reaches back past the window.
+            | ((.workflow_runs | length) < 100
+               or (.workflow_runs | last | .created_at | fromdateiso8601) < $since) as $complete
+            | [.workflow_runs[]
+               | select(.path == "dynamic/dependabot/dependabot-updates")
+               | select((.created_at | fromdateiso8601) >= $since)
+               | . + {job: (.name | sub(" - Update #[0-9]+$"; "") | sub(" for .*$"; ""))}]
+            | {status: "ok", days: $days,
+               complete: $complete,
+               failed: (group_by(.job)
+                        | map(sort_by(.created_at) | reverse
+                              | {job: .[0].job,
+                                 failures: (map(select(.conclusion == "failure")) | length),
+                                 latest_conclusion: .[0].conclusion,
+                                 latest_run: .[0].html_url})
+                        | map(select(.failures > 0))
+                        | sort_by(.job))}' <<<"$out" 2>/dev/null) || runs=""
+    fi
+    [[ -n $runs ]] || runs='{"status":"unknown"}'
+
+    # --- does the dependency graph see the lockfiles? -------------------------
+    #
+    # Only asked when the root holds a lockfile of an ecosystem the workflow
+    # does not cover (see LOCKFILE_RE), so most repos cost nothing here.
+    if jq -e --arg re "$LOCKFILE_RE" '(.root.entries // []) | any(.type == "blob" and (.name | test("^(" + $re + ")$")))' >/dev/null 2>&1 <<<"$node"; then
+        if out=$(api graphql -H 'Accept: application/vnd.github.hawkgirl-preview+json' \
+                -f query="$(query_dependency_graph)" -f owner="${repo%%/*}" -f name="${repo#*/}") &&
+            graph=$(jq -c '.data.repository.dependencyGraphManifests
+                           | select(type == "object")
+                           | {status: "ok", manifests: [.nodes[].filename],
+                              complete: (.totalCount <= (.nodes | length))}' <<<"$out" 2>/dev/null) &&
+            [[ -n $graph ]]; then
+            :
+        else
+            graph='{"status":"unknown"}'
+        fi
+    fi
+
+    # --- will Dependabot open security PRs at all? -----------------------------
+    #
+    # Security updates are what open a security PR. Turning alerts on does
+    # not turn them on, and with them off the workflow never has a PR to
+    # evaluate. The endpoint answers an admin token only: on github.a8c.com
+    # a token with push gets a 404 on every repo, including ones where the
+    # setting is on, so any error is unknown, never fail.
+    if ! out=$(api_rest "repos/$repo/automated-security-fixes"); then
+        sec_status=unknown
+        sec_detail="cannot read the security updates setting; it needs an admin token, and without one a 404 does not mean off"
+    else
+        case $(jq -r 'if .enabled != true then "off" elif .paused == true then "paused" else "on" end' <<<"$out" 2>/dev/null) in
+            on)
+                sec_status=pass
+                sec_detail="Dependabot security updates are enabled"
+                ;;
+            paused)
+                sec_status=fail
+                sec_detail="Dependabot security updates are paused, so no security PR opens (Settings > Advanced Security)"
+                ;;
+            off)
+                sec_status=fail
+                sec_detail="Dependabot security updates are disabled, so no security PR opens (Settings > Advanced Security)"
+                ;;
+            *)
+                sec_status=unknown
+                sec_detail="cannot parse the security updates setting"
+                ;;
+        esac
+    fi
+
     # --- is an alerts credential actually wired up? ---------------------------
     #
     # GITHUB_TOKEN cannot read the Dependabot alerts API under any
@@ -1070,6 +1373,8 @@ probe_repo() {
         --arg ts "$token_status" --arg td "$token_detail" --arg tn "$want_secret" \
         --arg cs "$checks_status" --arg cd "$checks_detail" \
         --arg gs "$config_status" --arg gd "$config_detail" --arg mc "$manifest_count" \
+        --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" --arg owner "$owner" --arg prs "$prs" \
+        --arg runs "$runs" \
         '{repo: $r}
          + (if $cs == "" then {} else {required_checks: {status: $cs, detail: $cd, source: "rest"}} end)
          + (if $gs == "" then {} else
@@ -1078,7 +1383,12 @@ probe_repo() {
             end)
          + (if $ts == "" then {} else
               {alerts_token: {status: $ts, detail: $td, source: "rest", secret: $tn}}
-            end)'
+            end)
+         + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)
+         + (if $graph == "" then {} else {dependency_graph: ($graph | fromjson)} end)
+         + (if $owner == "" then {} else {owner: ($owner | fromjson)} end)
+         + (if $prs == "" then {} else {dependabot_prs: ($prs | fromjson)} end)
+         + (if $runs == "" then {} else {update_runs: ($runs | fromjson)} end)'
 }
 
 phase_narrow() {
@@ -1112,6 +1422,8 @@ phase_narrow() {
     export AUDIT_NO_CACHE="$NO_CACHE"
     export AUDIT_RATE_FLOOR="$RATE_FLOOR"
     export AUDIT_ALERTS_TOKEN_SECRET="$ALERTS_TOKEN_SECRET"
+    export AUDIT_ORG="$ORG"
+    export AUDIT_EXCLUDE_TEAMS="$EXCLUDE_TEAMS"
 
     if [[ $JOBS -le 1 ]]; then
         local r
@@ -1144,6 +1456,7 @@ assemble() {
         --arg merge_method "$MERGE_METHOD" \
         --arg planned_mode "$MERGE_MODE" \
         --arg manifest_re "$MANIFEST_RE" \
+        --arg lockfile_re "$LOCKFILE_RE" \
         --arg ft "$FAST_TRACK_LABEL" \
         --arg pend "$PENDING_LABEL" \
         --arg sirt "$REVIEW_LABEL" \
@@ -1176,6 +1489,26 @@ assemble() {
 
         def manifests($n):
             (($n.root.entries // []) | map(select(.type == "blob") | .name));
+
+        # Root lockfiles of ecosystems the workflow does not cover, each with
+        # whether the dependency graph lists it: true, false, or null when
+        # the graph could not be read in full.
+        def unsupported($n; $nr):
+            [manifests($n)[]
+             | select(test("^(" + $lockfile_re + ")$"))
+             | . as $f
+             | {ecosystem: (if $f == "uv.lock" then "uv"
+                            elif $f == "poetry.lock" then "poetry"
+                            elif $f == "Gemfile.lock" then "bundler"
+                            elif $f == "go.sum" then "gomod"
+                            else "pip" end),
+                lockfile: $f,
+                in_dependency_graph: (
+                  if ($nr.dependency_graph.status // "") != "ok" then null
+                  elif ($nr.dependency_graph.manifests | index($f)) != null then true
+                  elif $nr.dependency_graph.complete then false
+                  else null end)}]
+            | sort_by(.lockfile);
 
         def has_manifest($n):
             (manifests($n) | any(test("^(" + $manifest_re + ")$")));
@@ -1354,7 +1687,9 @@ assemble() {
           | (["ADMIN","MAINTAIN","WRITE"] | index($perm)) as $write_access
           | ($write_access != null) as $trusted
           | narrow_for($repo) as $nr_early
+          | unsupported($n; $nr_early) as $unsupported
           | (has_manifest($n)
+             or (($unsupported | length) > 0)
              or (($nr_early.dependabot_config.manifest_count // 0) > 0)
              or (($n.openAlerts.totalCount // 0) > 0)) as $manifest
           | (($n.depYml != null) or ($n.depYaml != null)) as $any_config
@@ -1389,8 +1724,9 @@ assemble() {
               },
               access: {viewer_permission: $perm, write_access: $trusted},
               sweep_incomplete: (($n.sweep_incomplete // false) == true),
-              owner: ($teams[$repo] // {team: null, source: "unmapped", candidates: []}),
+              owner: ($teams[$repo] // $nr.owner // {team: null, source: "unmapped", candidates: []}),
               ecosystems: {
+                unsupported: $unsupported,
                 npm: (manifests($n) | any(. == "package.json")),
                 composer: (manifests($n) | any(. == "composer.json")),
                 manifests: (manifests($n) | map(select(
@@ -1452,6 +1788,13 @@ assemble() {
                     check("pass"; "Dependabot vulnerability alerts are enabled"; "graphql")
                   else
                     check("fail"; "Dependabot vulnerability alerts are disabled (Settings > Advanced Security)"; "graphql")
+                  end),
+
+                security_updates: (
+                  if ($nr.security_updates == null) then
+                    check("unknown"; "this repository was not probed, so the security updates setting was not read"; "rest")
+                  else
+                    check($nr.security_updates.status; $nr.security_updates.detail; "rest")
                   end),
 
                 dependabot_config: (
@@ -1550,6 +1893,18 @@ assemble() {
                 ($bpr | select(. != null) | select((.requiredApprovingReviewCount // 0) > 0)
                   | {id: "approval_rule", severity: "high",
                      detail: "classic protection requires \(.requiredApprovingReviewCount) approval(s); a queued bot PR will wait indefinitely"}),
+                (($nr.owner.codeowners_missing // []) | select(length > 0)
+                  | {id: "codeowners_team_missing", severity: "medium",
+                     detail: "CODEOWNERS names \(map("@\($repo | split("/")[0])/\(.)") | join(", ")), which this host does not have or you cannot see; GitHub requests no review from a team it cannot find"}),
+                ($unsupported | select(length > 0)
+                  | {id: "unsupported_ecosystem", severity: "medium",
+                     detail: ((map("unsupported ecosystem: \(.ecosystem) (\(.lockfile)\(
+                                    if .in_dependency_graph == false then ", not in the dependency graph"
+                                    elif .in_dependency_graph == null then ", dependency graph unreadable"
+                                    else "" end))") | join("; "))
+                             + (if any(.in_dependency_graph != true) then
+                                  "; the alert count does not cover a lockfile the dependency graph has not indexed"
+                                else "" end))}),
                 (select($trusted and $n.hasVulnerabilityAlertsEnabled == true and ($n.everAlerts.totalCount // 0) == 0 and $manifest)
                   | {id: "alerts_enabled_no_alerts_ever", severity: "medium",
                      detail: "alerts are on but none have ever been raised; a stub or unresolvable lockfile silences Dependabot exactly like this"}),
@@ -1589,7 +1944,7 @@ assemble() {
                 open_dependabot_prs: ($activity[$repo] // 0),
                 open_alerts: ($n.openAlerts.totalCount // 0),
                 alerts_ever: ($n.everAlerts.totalCount // 0),
-                alert_counts_trusted: $trusted
+                alert_counts_trusted: ($trusted and ($unsupported | all(.in_dependency_graph == true)))
               }
             }
 
@@ -1626,13 +1981,44 @@ assemble() {
                | .risks |= map(select(.id | IN("approval_rule", "update_restricted") | not))
              else . end)
 
+          # Open Dependabot PRs held back by a failing required check. With no
+          # named required check every failing check counts, and the record
+          # says so. A risk, never a verdict, since no setting is at fault.
+          | (.checks.required_checks.contexts // []) as $req
+          | ($nr.dependabot_prs // {status: "none", prs: []}) as $dp
+          | .dependabot_prs = (
+              ([($dp.prs // [])[]
+                | .failing_checks = (if ($req | length) > 0 then [.failing[] | select(. as $f | $req | index($f))] else .failing end)
+                | select((.failing_checks | length) > 0)
+                | del(.failing)]) as $failing
+              | {status: $dp.status, complete: ($dp.complete != false),
+                 required_known: (($req | length) > 0),
+                 failing: $failing,
+                 by_check: ([$failing[] | .number as $n | .failing_checks[] | {k: ., n: $n}]
+                            | group_by(.k) | map({key: .[0].k, value: map(.n)}) | from_entries)})
+          | .dependabot_prs as $d
+          | ([$d.failing[].alerts[]] | unique_by(.ghsa, .package)) as $fixes
+          | .risks += ([$d | select((.failing | length) > 0)
+              | {id: "dependabot_prs_failing",
+                 severity: (if $fixes | any(.severity | IN("HIGH", "CRITICAL")) then "high" else "medium" end),
+                 detail: "\(.failing | length) open Dependabot PR(s) fail \(if .required_known then "required" else "their" end) checks, holding back \($fixes | length) open alert fix(es), \($fixes | map(select(.severity | IN("HIGH", "CRITICAL"))) | length) high or critical: \(.by_check | to_entries | map("\(.key) (\(.value | map("#\(.)") | join(", ")))") | join("; "))"}])
+
+          # Dependabot update jobs that failed. High while a job still fails,
+          # since that ecosystem gets no PR at all.
+          | .update_runs = ($nr.update_runs // {status: "unknown"}) + {failed: ($nr.update_runs.failed // [])}
+          | .update_runs as $u
+          | .risks += ([$u | select((.failed | length) > 0)
+              | {id: "dependabot_update_runs_failing",
+                 severity: (if .failed | any(.latest_conclusion == "failure") then "high" else "medium" end),
+                 detail: "Dependabot update runs failed in the last \(.days) days, so these updates opened no PR: \(.failed | map("\(.job) (\(.failures) failed, latest \(.latest_conclusion), \(.latest_run))") | join("; "))"}])
+
           # Verdict, in this order so `unknown` can never be laundered into `fail`.
           | . as $rec
           | ([$rec.checks | to_entries[] | select(.value.status == "fail") | .key]) as $blockers
           | ([$rec.checks | to_entries[] | select(.value.status == "unknown") | .key]) as $unknowns
-          # bootstrap.sh fixes these four. The alerts token is deliberately not
+          # bootstrap.sh fixes these five. The alerts token is deliberately not
           # among them: it is one central secret, not per-repo work.
-          | (["auto_merge", "labels", "vuln_alerts", "required_checks"]) as $bootstrappable
+          | (["auto_merge", "labels", "vuln_alerts", "security_updates", "required_checks"]) as $bootstrappable
           | $rec + {
               adoption: (
                 if ($rec.caller.present | not) then "not-adopted"
@@ -1819,11 +2205,11 @@ render_summary() {
 }
 
 render_csv() {
-    printf 'repo,verdict,team,wave_band,wave_score,auto_merge,required_checks,labels,vuln_alerts,dependabot_config,caller_workflow,merge_method,merge_mode,blockers,risks\n'
+    printf 'repo,verdict,team,wave_band,wave_score,auto_merge,required_checks,labels,vuln_alerts,security_updates,dependabot_config,caller_workflow,merge_method,merge_mode,blockers,risks\n'
     jq -r '
         [.repo, .verdict, (.owner.team // ""), .wave.band, .wave.score,
          .checks.auto_merge.status, .checks.required_checks.status, .checks.labels.status,
-         .checks.vuln_alerts.status, .checks.dependabot_config.status,
+         .checks.vuln_alerts.status, .checks.security_updates.status, .checks.dependabot_config.status,
          .checks.caller_workflow.status, .checks.merge_method.status,
          (.caller.merge_mode.mode // ""),
          (.blockers | join(" ")), (.risks | map(.id) | join(" "))]
@@ -1858,6 +2244,10 @@ FILTER_STATUS=""
 FILTER_WAVE=""
 MERGE_METHOD="squash"
 MERGE_MODE=""
+# Root lockfiles of ecosystems the workflow does not cover. Their alerts
+# exist only once the dependency graph indexes the lockfile, which on
+# github.a8c.com it did not for uv.lock or go.sum.
+LOCKFILE_RE='uv\.lock|poetry\.lock|requirements[^/]*\.txt|Gemfile\.lock|go\.sum'
 # Manifest file names for the Dependabot ecosystems that have an advisory database.
 MANIFEST_RE='package\.json|composer\.json|pom\.xml|build\.gradle(\.kts)?|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.py|Gemfile|go\.mod|Cargo\.toml|mix\.exs|pubspec\.yaml|[^/]+\.csproj|packages\.config|Package\.swift'
 FAST_TRACK_LABEL="security-fast-track"
@@ -1875,6 +2265,12 @@ TEAM_OVERRIDES=""
 EXCLUDE_TEAMS="$DEFAULT_EXCLUDE_TEAMS"
 MAX_TEAM_SIZE="25%"
 MAX_OWNER_CANDIDATES=3
+# A committer's team larger than this is an org-wide or access-control team,
+# not an owner. On github.a8c.com the teams every cmp committer shares hold
+# 250 to 600 members; the owning team holds 8.
+COMMITTER_TEAM_MAX_MEMBERS=25
+# How far back to look for failed Dependabot update runs.
+UPDATE_RUN_DAYS=14
 FORMATS=""
 OUT_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dependabot-auto-merge/audit"
 FROM_JSONL=""
@@ -2045,6 +2441,8 @@ if [[ -n $PROBE_REPO ]]; then
     NO_CACHE=${AUDIT_NO_CACHE:-$NO_CACHE}
     RATE_FLOOR=${AUDIT_RATE_FLOOR:-$RATE_FLOOR}
     ALERTS_TOKEN_SECRET=${AUDIT_ALERTS_TOKEN_SECRET:-$ALERTS_TOKEN_SECRET}
+    ORG=${AUDIT_ORG:-}
+    EXCLUDE_TEAMS=${AUDIT_EXCLUDE_TEAMS:-$EXCLUDE_TEAMS}
     braked && exit 75
     probe_repo "$PROBE_REPO" >"$WORK/probes/$(printf '%s' "$PROBE_REPO" | tr -c 'A-Za-z0-9' '_').json"
     exit 0
