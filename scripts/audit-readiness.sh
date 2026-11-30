@@ -381,6 +381,37 @@ query DependencyGraph($owner: String!, $name: String!) {
 EOF
 }
 
+# A repo's open Dependabot PRs with the checks on each head commit, and its
+# open alerts with the PR Dependabot linked to each, if any.
+query_dependabot_failures() {
+    cat <<'EOF'
+query DependabotFailures($q: String!, $owner: String!, $name: String!) {
+  search(query: $q, type: ISSUE, first: 50) {
+    issueCount
+    nodes {
+      ... on PullRequest {
+        number title url body
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+          __typename
+          ... on CheckRun { name conclusion status }
+          ... on StatusContext { context state }
+        } } } } } }
+      }
+    }
+  }
+  repository(owner: $owner, name: $name) {
+    vulnerabilityAlerts(states: OPEN, first: 100) {
+      totalCount
+      nodes {
+        securityVulnerability { severity advisory { ghsaId } package { name } }
+        dependabotUpdate { pullRequest { number } }
+      }
+    }
+  }
+}
+EOF
+}
+
 query_dependabot_prs() {
     cat <<'EOF'
 query DependabotPRs($q: String!, $endCursor: String) {
@@ -1008,7 +1039,7 @@ probe_repo() {
     local repo=$1 node branch enc out summary
     local checks_status="" checks_detail="" config_status="" config_detail="" manifest_count=""
     local token_status="" token_detail=""
-    local sec_status="" sec_detail="" graph="" owner=""
+    local sec_status="" sec_detail="" graph="" owner="" prs=""
 
     node=$(jq -c --arg r "$repo" 'select(.nameWithOwner == $r)' "$AUDIT_WORK/nodes.jsonl" | head -1)
     if [[ -z $node ]]; then
@@ -1129,6 +1160,53 @@ probe_repo() {
     # --- who owns it, when no team index named anyone? -----------------------
     if ! jq -e --arg r "$repo" 'has($r)' "$WORK/teams.json" >/dev/null 2>&1; then
         owner=$(owner_fallback "$repo")
+    fi
+
+    # --- open Dependabot PRs that fail their checks ---------------------------
+    #
+    # Only for a repo the activity search found open Dependabot PRs on. Each
+    # PR keeps the checks failing on its head commit and the open alerts it
+    # would fix: the ones Dependabot linked to it, and the ones on a package
+    # its title or body says it updates. A grouped version update fixes
+    # alerts without being linked to them. Which failing checks are required
+    # is decided in assemble, where the required contexts are known.
+    if [[ $(jq -r --arg r "$repo" '.[$r] // 0' "$WORK/activity.json" 2>/dev/null) != 0 ]]; then
+        if out=$(api graphql -f query="$(query_dependabot_failures)" \
+                -f q="repo:$repo is:pr is:open author:app/dependabot" \
+                -f owner="${repo%%/*}" -f name="${repo#*/}") &&
+            prs=$(jq -c '
+                def updated_packages:
+                    [ (.title | capture("[Bb]ump (?<p>.+?)( from | in |$)")? | .p
+                         | select(startswith("the ") | not) | splits(", | and ")),
+                      (.body // "" | scan("Bumps \\[([^\\]]+)\\]") | .[0]),
+                      (.body // "" | scan("Updates `([^`]+)`") | .[0]) ]
+                    | map(select(length > 0)) | unique;
+                (.data.repository.vulnerabilityAlerts) as $va
+                | {status: "ok",
+                   complete: ((.data.search.issueCount <= (.data.search.nodes | length))
+                              and ($va.totalCount <= ($va.nodes | length))),
+                   prs: [.data.search.nodes[]
+                         | select(.number != null)
+                         | . as $pr
+                         | updated_packages as $pkgs
+                         | {number, title, url,
+                            failing: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [] | .[]
+                                       | select((.conclusion // .state // "")
+                                                | IN("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"))
+                                       | .name // .context] | unique),
+                            alerts: ([$va.nodes[]
+                                      | select(.dependabotUpdate.pullRequest.number == $pr.number
+                                               or (.securityVulnerability.package.name as $n | $pkgs | index($n)))
+                                      | {ghsa: .securityVulnerability.advisory.ghsaId,
+                                         severity: .securityVulnerability.severity,
+                                         package: .securityVulnerability.package.name}]
+                                     | unique_by(.ghsa, .package))}
+                         | select((.failing | length) > 0)]}' <<<"$out" 2>/dev/null) &&
+            [[ -n $prs ]]; then
+            :
+        else
+            prs='{"status":"unknown"}'
+        fi
     fi
 
     # --- does the dependency graph see the lockfiles? -------------------------
@@ -1255,7 +1333,7 @@ probe_repo() {
         --arg ts "$token_status" --arg td "$token_detail" --arg tn "$want_secret" \
         --arg cs "$checks_status" --arg cd "$checks_detail" \
         --arg gs "$config_status" --arg gd "$config_detail" --arg mc "$manifest_count" \
-        --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" --arg owner "$owner" \
+        --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" --arg owner "$owner" --arg prs "$prs" \
         '{repo: $r}
          + (if $cs == "" then {} else {required_checks: {status: $cs, detail: $cd, source: "rest"}} end)
          + (if $gs == "" then {} else
@@ -1267,7 +1345,8 @@ probe_repo() {
             end)
          + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)
          + (if $graph == "" then {} else {dependency_graph: ($graph | fromjson)} end)
-         + (if $owner == "" then {} else {owner: ($owner | fromjson)} end)'
+         + (if $owner == "" then {} else {owner: ($owner | fromjson)} end)
+         + (if $prs == "" then {} else {dependabot_prs: ($prs | fromjson)} end)'
 }
 
 phase_narrow() {
@@ -1859,6 +1938,28 @@ assemble() {
                  else . end)
                | .risks |= map(select(.id | IN("approval_rule", "update_restricted") | not))
              else . end)
+
+          # Open Dependabot PRs held back by a failing required check. With no
+          # named required check every failing check counts, and the record
+          # says so. A risk, never a verdict, since no setting is at fault.
+          | (.checks.required_checks.contexts // []) as $req
+          | ($nr.dependabot_prs // {status: "none", prs: []}) as $dp
+          | .dependabot_prs = (
+              ([($dp.prs // [])[]
+                | .failing_checks = (if ($req | length) > 0 then [.failing[] | select(. as $f | $req | index($f))] else .failing end)
+                | select((.failing_checks | length) > 0)
+                | del(.failing)]) as $failing
+              | {status: $dp.status, complete: ($dp.complete != false),
+                 required_known: (($req | length) > 0),
+                 failing: $failing,
+                 by_check: ([$failing[] | .number as $n | .failing_checks[] | {k: ., n: $n}]
+                            | group_by(.k) | map({key: .[0].k, value: map(.n)}) | from_entries)})
+          | .dependabot_prs as $d
+          | ([$d.failing[].alerts[]] | unique_by(.ghsa, .package)) as $fixes
+          | .risks += ([$d | select((.failing | length) > 0)
+              | {id: "dependabot_prs_failing",
+                 severity: (if $fixes | any(.severity | IN("HIGH", "CRITICAL")) then "high" else "medium" end),
+                 detail: "\(.failing | length) open Dependabot PR(s) fail \(if .required_known then "required" else "their" end) checks, holding back \($fixes | length) open alert fix(es), \($fixes | map(select(.severity | IN("HIGH", "CRITICAL"))) | length) high or critical: \(.by_check | to_entries | map("\(.key) (\(.value | map("#\(.)") | join(", ")))") | join("; "))"}])
 
           # Verdict, in this order so `unknown` can never be laundered into `fail`.
           | . as $rec

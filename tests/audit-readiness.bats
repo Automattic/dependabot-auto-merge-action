@@ -2410,3 +2410,132 @@ EOF
     [ "$(log_count contents)" -eq 0 ]
     [ "$(log_count commits)" -eq 0 ]
 }
+
+# --- failing Dependabot PRs (QAO-934) -----------------------------------------
+
+# On github-enterprise-mcp three grouped Dependabot PRs failed the same test
+# for days, one carrying fixes for two critical alerts, and nobody was told.
+# The audit lists open Dependabot PRs whose required checks fail, the alerts
+# each would fix, and groups them by the failing check.
+
+# The activity search, reporting $1 open Dependabot PRs on acme/widgets.
+open_dependabot_prs() {
+    jq -cn --argjson n "$1" '{data: {rateLimit: {cost: 1, remaining: 4999},
+        search: {issueCount: $n, pageInfo: {hasNextPage: false, endCursor: null},
+                 nodes: [range(0; $n) | {repository: {nameWithOwner: "acme/widgets"}}]}}}' \
+        | fixture graphql_DependabotPRs
+}
+
+# One open PR: number, title, body, then failing check names (comma-separated).
+pr_node() {
+    jq -cn --argjson n "$1" --arg t "$2" --arg b "$3" --arg f "$4" '{
+        number: $n, title: $t, url: "https://example.test/pull/\($n)", body: $b,
+        commits: {nodes: [{commit: {statusCheckRollup: {contexts: {nodes: (
+            ($f | split(",") | map(select(length > 0)
+                 | {__typename: "CheckRun", name: ., conclusion: "FAILURE", status: "COMPLETED"}))
+            + [{__typename: "CheckRun", name: "build", conclusion: "SUCCESS", status: "COMPLETED"},
+               {__typename: "StatusContext", context: "ok-status", state: "SUCCESS"}])}}}}]}}'
+}
+
+# One open alert: package, severity, GHSA, and optionally the PR it links to.
+alert_node() {
+    jq -cn --arg p "$1" --arg s "$2" --arg g "$3" --arg pr "${4:-}" '{
+        securityVulnerability: {severity: $s, advisory: {ghsaId: $g}, package: {name: $p}},
+        dependabotUpdate: (if $pr == "" then null else {pullRequest: {number: ($pr | tonumber)}} end)}'
+}
+
+# The DependabotFailures response: PR nodes on line 1 (a JSON array), alert
+# nodes on line 2.
+failures_fixture() {
+    jq -cn --argjson prs "$1" --argjson alerts "$2" '{data: {
+        search: {issueCount: ($prs | length), nodes: $prs},
+        repository: {vulnerabilityAlerts: {totalCount: ($alerts | length), nodes: $alerts}}}}' \
+        | fixture graphql_DependabotFailures
+}
+
+@test "an open Dependabot PR failing a required check is listed with the alerts it fixes" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 29 'Bump the npm_and_yarn group with 3 updates' 'Updates `vitest` from 3.0.0 to 4.0.0
+Updates `zod` from 3.0.0 to 4.0.0' ci)]" \
+        "[$(alert_node vitest CRITICAL GHSA-aaaa-bbbb-cccc), $(alert_node lodash HIGH GHSA-dddd-eeee-ffff)]"
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec '.dependabot_prs.failing | map(.number) | join(",")')" = "29" ]
+    [ "$(rec '.dependabot_prs.failing[0].failing_checks | join(",")')" = "ci" ]
+    [ "$(rec '.dependabot_prs.failing[0].alerts | map(.ghsa) | join(",")')" = "GHSA-aaaa-bbbb-cccc" ]
+    [ "$(rec '.risks[] | select(.id == "dependabot_prs_failing") | .severity')" = "high" ]
+}
+
+@test "a PR failing only a check that is not required is not listed" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 7 'Bump lodash from 4.17.20 to 4.17.21' '' lint)]" '[]'
+    run_audit
+    [ "$(rec '.dependabot_prs.failing | length')" -eq 0 ]
+    [ "$(rec '.risks | map(.id) | index("dependabot_prs_failing")')" = "null" ]
+}
+
+@test "failing PRs are grouped by the check they fail" {
+    repo_set '.defaultBranchRef.rules.nodes[0].parameters.requiredStatusChecks = [{context: "ci"}, {context: "lint"}]'
+    open_dependabot_prs 3
+    failures_fixture "[$(pr_node 25 'Bump a from 1 to 2' '' ci), $(pr_node 26 'Bump b from 1 to 2' '' ci,lint), $(pr_node 31 'Bump c from 1 to 2' '' lint)]" '[]'
+    run_audit
+    [ "$(rec '.dependabot_prs.by_check.ci | join(",")')" = "25,26" ]
+    [ "$(rec '.dependabot_prs.by_check.lint | join(",")')" = "26,31" ]
+    rec '.risks[] | select(.id == "dependabot_prs_failing") | .detail' | grep -qF 'ci (#25, #26)'
+}
+
+@test "an alert linked to the PR by Dependabot counts even when the PR does not name its package" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 128 'Bump serialize-javascript from 6.0.2 to 7.1.4 in the npm-security group' 'Updates `serialize-javascript` from 6.0.2 to 7.1.4' ci)]" \
+        "[$(alert_node qs MODERATE GHSA-1111-2222-3333 128), $(alert_node serialize-javascript HIGH GHSA-4444-5555-6666 126)]"
+    run_audit
+    [ "$(rec '.dependabot_prs.failing[0].alerts | map(.package) | sort | join(",")')" = "qs,serialize-javascript" ]
+}
+
+@test "a title bumping two packages matches alerts on both" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 1450 'Bump basic-ftp and @wordpress/scripts' 'Bumps [basic-ftp](https://example.test) to 5.0.6 and updates ancestor dependency' ci)]" \
+        "[$(alert_node basic-ftp CRITICAL GHSA-7777-8888-9999), $(alert_node @wordpress/scripts LOW GHSA-aaaa-1111-bbbb)]"
+    run_audit
+    [ "$(rec '.dependabot_prs.failing[0].alerts | map(.package) | sort | join(",")')" = "@wordpress/scripts,basic-ftp" ]
+}
+
+@test "a failing PR that fixes no high or critical alert is a medium risk" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 3 'Bump left-pad from 1 to 2' '' ci)]" "[$(alert_node left-pad LOW GHSA-cccc-dddd-eeee)]"
+    run_audit
+    [ "$(rec '.risks[] | select(.id == "dependabot_prs_failing") | .severity')" = "medium" ]
+}
+
+@test "a repo with no open Dependabot PR is not asked about failures" {
+    repo_set
+    open_dependabot_prs 0
+    run_audit
+    [ "$(log_count DependabotFailures)" -eq 0 ]
+    [ "$(rec '.dependabot_prs.failing | length')" -eq 0 ]
+}
+
+@test "unreadable PR checks never change the verdict" {
+    repo_set
+    open_dependabot_prs 2
+    fixture graphql_DependabotFailures.err <<<'gh: Resource not accessible (HTTP 403)'
+    run_audit
+    [ "$(rec .dependabot_prs.status)" = "unknown" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+# videopress has 135 open alerts, and the query reads the first 100.
+@test "a repo with more alerts than one page says its failing PR list is incomplete" {
+    repo_set
+    open_dependabot_prs 1
+    failures_fixture "[$(pr_node 3 'Bump left-pad from 1 to 2' '' ci)]" "[$(alert_node left-pad LOW GHSA-cccc-dddd-eeee)]"
+    jq '.data.repository.vulnerabilityAlerts.totalCount = 135' "$GH_STUB_DIR/graphql_DependabotFailures" >"$BATS_TEST_TMPDIR/f" &&
+        mv "$BATS_TEST_TMPDIR/f" "$GH_STUB_DIR/graphql_DependabotFailures"
+    run_audit
+    [ "$(rec .dependabot_prs.complete)" = "false" ]
+}
