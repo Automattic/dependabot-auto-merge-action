@@ -223,7 +223,7 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 | `pass` | configured |
 | `fail` | positively observed as not configured |
 | `unknown` | your token cannot see it |
-| `na` | the repo has no dependency manifest Dependabot reads (npm, Composer, Maven, Gradle, pip, Bundler, Go, Cargo, NuGet, Hex, Pub or Swift) and no open alert, so the check cannot apply |
+| `na` | the repo has no dependency manifest Dependabot reads (npm, Composer, Maven, Gradle, pip, Bundler, Go, Cargo, NuGet, Hex, Pub or Swift), no lockfile from the list below and no open alert, so the check cannot apply |
 
 **`unknown` is not `fail`.** Several of the settings this audit reads are only visible to a token with write or admin access. A repo you cannot fully see is reported `unknown`, never as broken. A repo is `ready` only when nothing failed and nothing is unknown.
 
@@ -241,6 +241,8 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 10. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
 
 It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, and a caller with neither `review-team` nor `review-users`.
+
+A root lockfile of an ecosystem the workflow does not cover (`uv.lock`, `poetry.lock`, `requirements*.txt`, `Gemfile.lock` or `go.sum`) is reported as a risk, `unsupported ecosystem: <name>`, and listed under `ecosystems.unsupported`. Such a repo is never `na`. The audit asks the dependency graph whether it lists each of these lockfiles. When it does not, or cannot be read, `alert_counts_trusted` is false, because Dependabot raises no alert for a package the dependency graph has not indexed and an alert count of 0 means nothing.
 
 Each adopted repository's merge mode is in its record, and in the `table`, `csv` and `summary` views. A caller with no `schedule` trigger and no `merge-mode` counts as `human-only`. For a `human-only` repository, the checks that only the scheduled merge needs (checks 1, 2, 8 and 9) report `na` rather than `fail`, keeping their detail, and the approval and restricted-update risks are dropped, since a person merges each PR.
 

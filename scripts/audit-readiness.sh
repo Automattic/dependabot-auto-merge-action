@@ -33,8 +33,8 @@ Every check reports one of four states:
   pass      configured
   fail      positively observed as not configured
   unknown   your token cannot see it — NOT the same as fail
-  na        the repo has no dependency manifest Dependabot reads and no open alert,
-            so the check cannot apply
+  na        the repo has no dependency manifest Dependabot reads, no lockfile
+            of another ecosystem and no open alert, so the check cannot apply
 
 A repo is `ready` only when nothing failed and nothing is unknown.
 
@@ -364,6 +364,18 @@ query TeamRepos($org: String!, $slug: String!, $endCursor: String) {
         edges { permission node { nameWithOwner } }
       }
     }
+  }
+}
+EOF
+}
+
+# The manifests the dependency graph has indexed. A lockfile missing from it
+# raises no alerts, so an alert count of 0 says nothing about it.
+query_dependency_graph() {
+    cat <<'EOF'
+query DependencyGraph($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    dependencyGraphManifests(first: 100) { totalCount nodes { filename } }
   }
 }
 EOF
@@ -878,7 +890,7 @@ probe_repo() {
     local repo=$1 node branch enc out summary
     local checks_status="" checks_detail="" config_status="" config_detail="" manifest_count=""
     local token_status="" token_detail=""
-    local sec_status="" sec_detail=""
+    local sec_status="" sec_detail="" graph=""
 
     node=$(jq -c --arg r "$repo" 'select(.nameWithOwner == $r)' "$AUDIT_WORK/nodes.jsonl" | head -1)
     if [[ -z $node ]]; then
@@ -996,6 +1008,24 @@ probe_repo() {
         fi
     fi
 
+    # --- does the dependency graph see the lockfiles? -------------------------
+    #
+    # Only asked when the root holds a lockfile of an ecosystem the workflow
+    # does not cover (see LOCKFILE_RE), so most repos cost nothing here.
+    if jq -e --arg re "$LOCKFILE_RE" '(.root.entries // []) | any(.type == "blob" and (.name | test("^(" + $re + ")$")))' >/dev/null 2>&1 <<<"$node"; then
+        if out=$(api graphql -H 'Accept: application/vnd.github.hawkgirl-preview+json' \
+                -f query="$(query_dependency_graph)" -f owner="${repo%%/*}" -f name="${repo#*/}") &&
+            graph=$(jq -c '.data.repository.dependencyGraphManifests
+                           | select(type == "object")
+                           | {status: "ok", manifests: [.nodes[].filename],
+                              complete: (.totalCount <= (.nodes | length))}' <<<"$out" 2>/dev/null) &&
+            [[ -n $graph ]]; then
+            :
+        else
+            graph='{"status":"unknown"}'
+        fi
+    fi
+
     # --- will Dependabot open security PRs at all? -----------------------------
     #
     # Security updates are what open a security PR. Turning alerts on does
@@ -1102,7 +1132,7 @@ probe_repo() {
         --arg ts "$token_status" --arg td "$token_detail" --arg tn "$want_secret" \
         --arg cs "$checks_status" --arg cd "$checks_detail" \
         --arg gs "$config_status" --arg gd "$config_detail" --arg mc "$manifest_count" \
-        --arg ss "$sec_status" --arg sd "$sec_detail" \
+        --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" \
         '{repo: $r}
          + (if $cs == "" then {} else {required_checks: {status: $cs, detail: $cd, source: "rest"}} end)
          + (if $gs == "" then {} else
@@ -1112,7 +1142,8 @@ probe_repo() {
          + (if $ts == "" then {} else
               {alerts_token: {status: $ts, detail: $td, source: "rest", secret: $tn}}
             end)
-         + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)'
+         + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)
+         + (if $graph == "" then {} else {dependency_graph: ($graph | fromjson)} end)'
 }
 
 phase_narrow() {
@@ -1178,6 +1209,7 @@ assemble() {
         --arg merge_method "$MERGE_METHOD" \
         --arg planned_mode "$MERGE_MODE" \
         --arg manifest_re "$MANIFEST_RE" \
+        --arg lockfile_re "$LOCKFILE_RE" \
         --arg ft "$FAST_TRACK_LABEL" \
         --arg pend "$PENDING_LABEL" \
         --arg sirt "$REVIEW_LABEL" \
@@ -1210,6 +1242,26 @@ assemble() {
 
         def manifests($n):
             (($n.root.entries // []) | map(select(.type == "blob") | .name));
+
+        # Root lockfiles of ecosystems the workflow does not cover, each with
+        # whether the dependency graph lists it: true, false, or null when
+        # the graph could not be read in full.
+        def unsupported($n; $nr):
+            [manifests($n)[]
+             | select(test("^(" + $lockfile_re + ")$"))
+             | . as $f
+             | {ecosystem: (if $f == "uv.lock" then "uv"
+                            elif $f == "poetry.lock" then "poetry"
+                            elif $f == "Gemfile.lock" then "bundler"
+                            elif $f == "go.sum" then "gomod"
+                            else "pip" end),
+                lockfile: $f,
+                in_dependency_graph: (
+                  if ($nr.dependency_graph.status // "") != "ok" then null
+                  elif ($nr.dependency_graph.manifests | index($f)) != null then true
+                  elif $nr.dependency_graph.complete then false
+                  else null end)}]
+            | sort_by(.lockfile);
 
         def has_manifest($n):
             (manifests($n) | any(test("^(" + $manifest_re + ")$")));
@@ -1388,7 +1440,9 @@ assemble() {
           | (["ADMIN","MAINTAIN","WRITE"] | index($perm)) as $write_access
           | ($write_access != null) as $trusted
           | narrow_for($repo) as $nr_early
+          | unsupported($n; $nr_early) as $unsupported
           | (has_manifest($n)
+             or (($unsupported | length) > 0)
              or (($nr_early.dependabot_config.manifest_count // 0) > 0)
              or (($n.openAlerts.totalCount // 0) > 0)) as $manifest
           | (($n.depYml != null) or ($n.depYaml != null)) as $any_config
@@ -1425,6 +1479,7 @@ assemble() {
               sweep_incomplete: (($n.sweep_incomplete // false) == true),
               owner: ($teams[$repo] // {team: null, source: "unmapped", candidates: []}),
               ecosystems: {
+                unsupported: $unsupported,
                 npm: (manifests($n) | any(. == "package.json")),
                 composer: (manifests($n) | any(. == "composer.json")),
                 manifests: (manifests($n) | map(select(
@@ -1591,6 +1646,15 @@ assemble() {
                 ($bpr | select(. != null) | select((.requiredApprovingReviewCount // 0) > 0)
                   | {id: "approval_rule", severity: "high",
                      detail: "classic protection requires \(.requiredApprovingReviewCount) approval(s); a queued bot PR will wait indefinitely"}),
+                ($unsupported | select(length > 0)
+                  | {id: "unsupported_ecosystem", severity: "medium",
+                     detail: ((map("unsupported ecosystem: \(.ecosystem) (\(.lockfile)\(
+                                    if .in_dependency_graph == false then ", not in the dependency graph"
+                                    elif .in_dependency_graph == null then ", dependency graph unreadable"
+                                    else "" end))") | join("; "))
+                             + (if any(.in_dependency_graph != true) then
+                                  "; the alert count does not cover a lockfile the dependency graph has not indexed"
+                                else "" end))}),
                 (select($trusted and $n.hasVulnerabilityAlertsEnabled == true and ($n.everAlerts.totalCount // 0) == 0 and $manifest)
                   | {id: "alerts_enabled_no_alerts_ever", severity: "medium",
                      detail: "alerts are on but none have ever been raised; a stub or unresolvable lockfile silences Dependabot exactly like this"}),
@@ -1630,7 +1694,7 @@ assemble() {
                 open_dependabot_prs: ($activity[$repo] // 0),
                 open_alerts: ($n.openAlerts.totalCount // 0),
                 alerts_ever: ($n.everAlerts.totalCount // 0),
-                alert_counts_trusted: $trusted
+                alert_counts_trusted: ($trusted and ($unsupported | all(.in_dependency_graph == true)))
               }
             }
 
@@ -1899,6 +1963,10 @@ FILTER_STATUS=""
 FILTER_WAVE=""
 MERGE_METHOD="squash"
 MERGE_MODE=""
+# Root lockfiles of ecosystems the workflow does not cover. Their alerts
+# exist only once the dependency graph indexes the lockfile, which on
+# github.a8c.com it did not for uv.lock or go.sum.
+LOCKFILE_RE='uv\.lock|poetry\.lock|requirements[^/]*\.txt|Gemfile\.lock|go\.sum'
 # Manifest file names for the Dependabot ecosystems that have an advisory database.
 MANIFEST_RE='package\.json|composer\.json|pom\.xml|build\.gradle(\.kts)?|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.py|Gemfile|go\.mod|Cargo\.toml|mix\.exs|pubspec\.yaml|[^/]+\.csproj|packages\.config|Package\.swift'
 FAST_TRACK_LABEL="security-fast-track"

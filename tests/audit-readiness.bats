@@ -2174,3 +2174,88 @@ JSON
     [ "$status" -eq 0 ]
     grep -qF -- 'security_updates' <<<"$output"
 }
+
+# --- lockfiles of other ecosystems (QAO-887) ---------------------------------
+
+# data-science-team on github.a8c.com: pyproject.toml and a 204-package
+# uv.lock. The dependency graph lists pyproject.toml with 0 dependencies and
+# not uv.lock, so its 0 open alerts says nothing about the locked versions.
+
+# A repo with no Dependabot config whose root holds the files in $@.
+root_files() {
+    local entries tree f
+    entries=$(for f in "$@"; do printf '{"name":"%s","type":"blob"}\n' "$f"; done | jq -sc .)
+    tree=$(for f in "$@"; do printf '{"type":"blob","path":"%s"}\n' "$f"; done | jq -sc '{truncated: false, tree: .}')
+    repo_set ". * {depYml: null, depYaml: null} | .root.entries = $entries"
+    fixture GET_repos_acme_widgets_git_trees_main_recursive_1 <<<"$tree"
+}
+
+# The dependency graph's manifest list, one filename per argument.
+dependency_graph() {
+    local f
+    for f in "$@"; do printf '{"filename":"%s"}\n' "$f"; done | jq -sc '
+        {data: {repository: {dependencyGraphManifests: {totalCount: length, nodes: .}}}}' \
+        | fixture graphql_DependencyGraph
+}
+
+@test "a uv.lock is reported as an unsupported ecosystem" {
+    root_files pyproject.toml uv.lock
+    dependency_graph pyproject.toml
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "uv" ]
+    rec '.risks[] | select(.id == "unsupported_ecosystem") | .detail' | grep -qF 'unsupported ecosystem: uv'
+    [ "$(rec .verdict)" != "na" ]
+}
+
+@test "a lockfile the dependency graph does not list makes the alert count untrusted" {
+    root_files pyproject.toml uv.lock
+    dependency_graph pyproject.toml
+    run_audit
+    [ "$(rec .activity.alert_counts_trusted)" = "false" ]
+    [ "$(rec '.ecosystems.unsupported[0].in_dependency_graph')" = "false" ]
+    [ "$(rec .wave.confidence)" = "low" ]
+}
+
+@test "a lockfile the dependency graph lists keeps the alert count trusted" {
+    root_files Gemfile Gemfile.lock
+    dependency_graph Gemfile Gemfile.lock
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "bundler" ]
+    [ "$(rec '.ecosystems.unsupported[0].in_dependency_graph')" = "true" ]
+    [ "$(rec .activity.alert_counts_trusted)" = "true" ]
+}
+
+@test "an unreadable dependency graph makes the alert count untrusted" {
+    root_files go.mod go.sum
+    fixture graphql_DependencyGraph.err <<<'gh: Resource not accessible (HTTP 403)'
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "gomod" ]
+    [ "$(rec '.ecosystems.unsupported[0].in_dependency_graph')" = "null" ]
+    [ "$(rec .activity.alert_counts_trusted)" = "false" ]
+}
+
+@test "a lockfile alone is never na" {
+    root_files poetry.lock
+    dependency_graph
+    run_audit
+    [ "$(rec .verdict)" != "na" ]
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | join(",")')" = "poetry" ]
+}
+
+@test "every requirements file is read as pip" {
+    root_files requirements.txt requirements-dev.txt
+    dependency_graph requirements.txt
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | map(.lockfile) | join(",")')" = "requirements-dev.txt,requirements.txt" ]
+    [ "$(rec '.ecosystems.unsupported | map(.ecosystem) | unique | join(",")')" = "pip" ]
+    [ "$(rec .activity.alert_counts_trusted)" = "false" ]
+}
+
+@test "a repo with no such lockfile does not read the dependency graph" {
+    repo_set
+    run_audit
+    [ "$(rec '.ecosystems.unsupported | length')" -eq 0 ]
+    [ "$(log_count DependencyGraph)" -eq 0 ]
+    [ "$(rec .activity.alert_counts_trusted)" = "true" ]
+}
