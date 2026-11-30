@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # Tests for the dark telemetry emitter (QAO-778). Each job has a "Record
 # telemetry" step that builds its events to the contract in docs/telemetry/
-# and writes them to the log and the job summary. Nothing is sent.
+# and writes them to the log and the job summary. It sends them only when
+# the caller passes both telemetry secrets (QAO-839).
 #
 # The steps are pulled out of the YAML and run with the step outputs they
 # read set by hand. Every event they print is then checked by the contract's
@@ -499,6 +500,30 @@ STUB
     export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value CURL_EXIT=22 CURL_CODE=403
     preflight preflight_pass
     grep -qxF 'telemetry: sent, HTTP 403' <<<"$output"
+}
+
+@test "without the telemetry secrets no job sends, and each exits 0" {
+    stub_curl
+    unset TELEMETRY_ENDPOINT TELEMETRY_TOKEN
+    # Each helper asserts the step exited 0.
+    preflight preflight_pass
+    evaluation
+    evaluate
+    scheduled '{"outcome":"scheduled_merge_merged","pr":"301","pr_head_sha":"1111111111111111111111111111111111111111","pr_age_days":9.4}'
+    [ ! -s "$CURL_LOG" ]
+    [ "$(grep -cxF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY")" -eq 3 ]
+}
+
+@test "quotes, backslashes and newlines in a value reach the event intact" {
+    # Values reach the JSON only through jq --arg. Spliced into a JSON string
+    # by the shell, any of these would break the event or add a field.
+    evaluation
+    export GITHUB_REPOSITORY='acme/wid"gets'
+    export DEPENDENCY_NAMES=$'web"pack\\, "x": 1\nlodash'
+    evaluate
+    [ "$(field repo)" = "$GITHUB_REPOSITORY" ]
+    [ "$(field dependency_names)" = "$DEPENDENCY_NAMES" ]
+    [ "$(field x)" = "<absent>" ]
 }
 
 # Last, so it sees every event the tests above built. bats runs a file's
