@@ -886,11 +886,129 @@ phase_activity() {
 # bootstrap's, so the audit's verdict can never contradict the job it exists
 # to predict.
 
+# The teams of the committers on stdin, one "login<TAB>commits" per line,
+# as a GraphQL document. userLogins narrows to teams holding every login
+# given, so each committer gets an alias of its own.
+query_committer_teams() {
+    local org=$1 i=0 login count
+    printf 'query CommitterTeams {\n'
+    while IFS=$'\t' read -r login count; do
+        [[ -n $login ]] || continue
+        printf '  u_%d: organization(login: %s) { teams(first: 100, userLogins: [%s]) { nodes { slug members { totalCount } } } }\n' \
+            "$i" "$(gql_str "$org")" "$(gql_str "$login")"
+        i=$((i + 1))
+    done
+    printf '}\n'
+}
+
+# An owner for repository $1 when the team index named none, as a JSON
+# object, or nothing. Tried in order, each labelled in .source:
+#   grant       a team with admin or maintain on the repo (--repo mode only;
+#               an org run already read every grant from the team index)
+#   codeowners  the team owning * in CODEOWNERS (the last * rule, as GitHub
+#               reads it), or else the team owning the most rules
+#   committers  the small team whose members wrote most of the last 30
+#               commits, a guess rather than a grant
+# A CODEOWNERS team the org does not have is listed in codeowners_missing
+# whatever the outcome, since it silently drops review requests.
+owner_fallback() {
+    local repo=$1 out text="" path pick missing="[]" exists="[]" ref slug org
+    if [[ -z $ORG ]] && out=$(api_rest "repos/$repo/teams?per_page=100"); then
+        pick=$(jq -c --arg ex " $EXCLUDE_TEAMS " '
+            [.[] | select(.permission == "admin" or .permission == "maintain")
+                 | select(.slug as $s | $ex | contains(" " + $s + " ") | not)]
+            | sort_by((if .permission == "admin" then 0 else 1 end), .slug)
+            | select(length > 0)
+            | {team: .[0].slug, permission: (.[0].permission | ascii_upcase),
+               candidates: map(.slug), source: "grant"}' <<<"$out" 2>/dev/null)
+        if [[ -n $pick ]]; then
+            printf '%s\n' "$pick"
+            return 0
+        fi
+    fi
+
+    # GitHub reads the first of these that exists.
+    for path in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+        if out=$(api_rest "repos/$repo/contents/$path"); then
+            text=$(jq -r '.content | gsub("\\s"; "") | @base64d' <<<"$out" 2>/dev/null) || text=""
+            break
+        fi
+    done
+
+    if [[ -n $text ]]; then
+        local rules
+        # One {pattern, teams} per rule, comments dropped, teams as org/slug.
+        rules=$(jq -Rsc '
+            split("\n")
+            | map(sub("(^|\\s)#.*$"; "") | [splits("\\s+")] | map(select(length > 0)))
+            | map(select(length > 1)
+                  | {pattern: .[0],
+                     teams: (.[1:] | map(select(test("^@[^/]+/.+$")) | ltrimstr("@")))})' <<<"$text")
+        while read -r ref; do
+            [[ -n $ref ]] || continue
+            org=${ref%%/*}
+            slug=${ref#*/}
+            if api_rest "orgs/$org/teams/$slug" >/dev/null; then
+                exists=$(jq -c --arg t "$ref" '. + [$t]' <<<"$exists")
+            elif api_err_matches 'HTTP 404'; then
+                missing=$(jq -c --arg t "$ref" '. + [$t]' <<<"$missing")
+            fi
+        done < <(jq -r '[.[].teams[]] | unique | .[]' <<<"$rules")
+
+        pick=$(jq -c --argjson ok "$exists" --argjson missing "$missing" --arg path "$path" '
+            map(.teams |= map(select(. as $t | $ok | index($t))))
+            | (map(select(.pattern == "*" and (.teams | length) > 0)) | last | .teams[0]) as $star
+            | ([.[].teams[]] | group_by(.) | map({t: .[0], n: length}) | sort_by(-.n, .t)) as $ranked
+            | ($star // $ranked[0].t) as $team
+            | select($team != null)
+            | {team: ($team | sub("^[^/]+/"; "")), permission: null,
+               candidates: ($ranked | map(.t | sub("^[^/]+/"; ""))),
+               source: "codeowners", codeowners_path: $path,
+               codeowners_missing: ($missing | map(sub("^[^/]+/"; "")))}' <<<"$rules" 2>/dev/null)
+        if [[ -n $pick ]]; then
+            printf '%s\n' "$pick"
+            return 0
+        fi
+    fi
+
+    local committers doc
+    if out=$(api_rest "repos/$repo/commits?per_page=30") &&
+        committers=$(jq -r '
+            [.[] | .author | select(. != null and .type == "User" and (.login | endswith("[bot]") | not)) | .login]
+            | reduce .[] as $l ([]; if any(.[0] == $l) then map(if .[0] == $l then [.[0], .[1] + 1] else . end) else . + [[$l, 1]] end)
+            | .[] | @tsv' <<<"$out" 2>/dev/null) &&
+        [[ -n $committers ]]; then
+        doc=$(query_committer_teams "${repo%%/*}" <<<"$committers")
+        if out=$(api graphql -f query="$doc"); then
+            pick=$(jq -c --arg counts "$committers" --arg ex " $EXCLUDE_TEAMS " --argjson max "$COMMITTER_TEAM_MAX_MEMBERS" '
+                ($counts | split("\n") | map(select(length > 0) | split("\t") | .[1] | tonumber)) as $c
+                | [range(0; $c | length) as $i
+                   | (.data["u_\($i)"].teams.nodes // [])[]
+                   | select(.members.totalCount <= $max)
+                   | select(.slug as $s | $ex | contains(" " + $s + " ") | not)
+                   | {slug, size: .members.totalCount, n: $c[$i]}]
+                | group_by(.slug)
+                | map({slug: .[0].slug, size: .[0].size, score: (map(.n) | add)})
+                | sort_by(-.score, .size, .slug)
+                | select(length > 0)
+                | {team: .[0].slug, permission: null, candidates: (.[0:3] | map(.slug)),
+                   source: "committers"}' <<<"$out" 2>/dev/null)
+        fi
+    fi
+
+    if [[ -n $pick ]]; then
+        jq -c --argjson missing "$missing" '. + {codeowners_missing: ($missing | map(sub("^[^/]+/"; "")))}' <<<"$pick"
+    elif [[ $missing != "[]" ]]; then
+        jq -cn --argjson missing "$missing" '{team: null, source: "unmapped", candidates: [],
+                                              codeowners_missing: ($missing | map(sub("^[^/]+/"; "")))}'
+    fi
+}
+
 probe_repo() {
     local repo=$1 node branch enc out summary
     local checks_status="" checks_detail="" config_status="" config_detail="" manifest_count=""
     local token_status="" token_detail=""
-    local sec_status="" sec_detail="" graph=""
+    local sec_status="" sec_detail="" graph="" owner=""
 
     node=$(jq -c --arg r "$repo" 'select(.nameWithOwner == $r)' "$AUDIT_WORK/nodes.jsonl" | head -1)
     if [[ -z $node ]]; then
@@ -1006,6 +1124,11 @@ probe_repo() {
                 config_detail="no config needed; every manifest is at the root, which Dependabot covers by default"
             fi
         fi
+    fi
+
+    # --- who owns it, when no team index named anyone? -----------------------
+    if ! jq -e --arg r "$repo" 'has($r)' "$WORK/teams.json" >/dev/null 2>&1; then
+        owner=$(owner_fallback "$repo")
     fi
 
     # --- does the dependency graph see the lockfiles? -------------------------
@@ -1132,7 +1255,7 @@ probe_repo() {
         --arg ts "$token_status" --arg td "$token_detail" --arg tn "$want_secret" \
         --arg cs "$checks_status" --arg cd "$checks_detail" \
         --arg gs "$config_status" --arg gd "$config_detail" --arg mc "$manifest_count" \
-        --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" \
+        --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" --arg owner "$owner" \
         '{repo: $r}
          + (if $cs == "" then {} else {required_checks: {status: $cs, detail: $cd, source: "rest"}} end)
          + (if $gs == "" then {} else
@@ -1143,7 +1266,8 @@ probe_repo() {
               {alerts_token: {status: $ts, detail: $td, source: "rest", secret: $tn}}
             end)
          + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)
-         + (if $graph == "" then {} else {dependency_graph: ($graph | fromjson)} end)'
+         + (if $graph == "" then {} else {dependency_graph: ($graph | fromjson)} end)
+         + (if $owner == "" then {} else {owner: ($owner | fromjson)} end)'
 }
 
 phase_narrow() {
@@ -1177,6 +1301,8 @@ phase_narrow() {
     export AUDIT_NO_CACHE="$NO_CACHE"
     export AUDIT_RATE_FLOOR="$RATE_FLOOR"
     export AUDIT_ALERTS_TOKEN_SECRET="$ALERTS_TOKEN_SECRET"
+    export AUDIT_ORG="$ORG"
+    export AUDIT_EXCLUDE_TEAMS="$EXCLUDE_TEAMS"
 
     if [[ $JOBS -le 1 ]]; then
         local r
@@ -1477,7 +1603,7 @@ assemble() {
               },
               access: {viewer_permission: $perm, write_access: $trusted},
               sweep_incomplete: (($n.sweep_incomplete // false) == true),
-              owner: ($teams[$repo] // {team: null, source: "unmapped", candidates: []}),
+              owner: ($teams[$repo] // $nr.owner // {team: null, source: "unmapped", candidates: []}),
               ecosystems: {
                 unsupported: $unsupported,
                 npm: (manifests($n) | any(. == "package.json")),
@@ -1646,6 +1772,9 @@ assemble() {
                 ($bpr | select(. != null) | select((.requiredApprovingReviewCount // 0) > 0)
                   | {id: "approval_rule", severity: "high",
                      detail: "classic protection requires \(.requiredApprovingReviewCount) approval(s); a queued bot PR will wait indefinitely"}),
+                (($nr.owner.codeowners_missing // []) | select(length > 0)
+                  | {id: "codeowners_team_missing", severity: "medium",
+                     detail: "CODEOWNERS names \(map("@\($repo | split("/")[0])/\(.)") | join(", ")), which this host does not have or you cannot see; GitHub requests no review from a team it cannot find"}),
                 ($unsupported | select(length > 0)
                   | {id: "unsupported_ecosystem", severity: "medium",
                      detail: ((map("unsupported ecosystem: \(.ecosystem) (\(.lockfile)\(
@@ -1984,6 +2113,10 @@ TEAM_OVERRIDES=""
 EXCLUDE_TEAMS="$DEFAULT_EXCLUDE_TEAMS"
 MAX_TEAM_SIZE="25%"
 MAX_OWNER_CANDIDATES=3
+# A committer's team larger than this is an org-wide or access-control team,
+# not an owner. On github.a8c.com the teams every cmp committer shares hold
+# 250 to 600 members; the owning team holds 8.
+COMMITTER_TEAM_MAX_MEMBERS=25
 FORMATS=""
 OUT_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dependabot-auto-merge/audit"
 FROM_JSONL=""
@@ -2154,6 +2287,8 @@ if [[ -n $PROBE_REPO ]]; then
     NO_CACHE=${AUDIT_NO_CACHE:-$NO_CACHE}
     RATE_FLOOR=${AUDIT_RATE_FLOOR:-$RATE_FLOOR}
     ALERTS_TOKEN_SECRET=${AUDIT_ALERTS_TOKEN_SECRET:-$ALERTS_TOKEN_SECRET}
+    ORG=${AUDIT_ORG:-}
+    EXCLUDE_TEAMS=${AUDIT_EXCLUDE_TEAMS:-$EXCLUDE_TEAMS}
     braked && exit 75
     probe_repo "$PROBE_REPO" >"$WORK/probes/$(printf '%s' "$PROBE_REPO" | tr -c 'A-Za-z0-9' '_').json"
     exit 0

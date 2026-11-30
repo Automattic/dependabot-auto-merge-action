@@ -2259,3 +2259,154 @@ dependency_graph() {
     [ "$(log_count DependencyGraph)" -eq 0 ]
     [ "$(rec .activity.alert_counts_trusted)" = "true" ]
 }
+
+# --- owner fallback (QAO-889) --------------------------------------------------
+
+# Repos that grant only an org-wide team have no admin or maintain team to
+# name. The audit then reads CODEOWNERS, and then the teams of recent human
+# committers, and says which one it used.
+
+# CODEOWNERS at path $1 (default .github/CODEOWNERS), its text on stdin.
+codeowners_fixture() {
+    local path=${1:-.github/CODEOWNERS}
+    jq -Rs '{content: @base64, encoding: "base64"}' \
+        | fixture "GET_repos_acme_widgets_contents_${path//[^A-Za-z0-9]/_}"
+}
+
+# Teams in the acme org that exist.
+teams_exist() {
+    local t
+    for t in "$@"; do
+        jq -cn --arg s "$t" '{slug: $s, members_count: 5}' | fixture "GET_orgs_acme_teams_$t"
+    done
+}
+
+# Recent commits, one author login per argument; a login ending in [bot]
+# is a Bot.
+commits_fixture() {
+    printf '%s\n' "$@" | jq -R '{author: {login: ., type: (if endswith("[bot]") then "Bot" else "User" end)}}' \
+        | jq -s . | fixture GET_repos_acme_widgets_commits_per_page_30
+}
+
+# Team memberships for committers, as login=slug:size,slug:size arguments,
+# in the order the committers are first seen.
+committer_teams_fixture() {
+    local arg i=0 out='{"data":{}}' teams
+    for arg in "$@"; do
+        teams=${arg#*=}
+        out=$(jq -c --arg k "u_$i" --arg t "$teams" '
+            .data[$k] = {teams: {nodes: ($t | split(",") | map(select(length > 0) | split(":")
+                                         | {slug: .[0], members: {totalCount: (.[1] | tonumber)}}))}}' <<<"$out")
+        i=$((i + 1))
+    done
+    printf '%s' "$out" | fixture graphql_CommitterTeams
+}
+
+@test "CODEOWNERS names the owner when no team holds admin or maintain" {
+    repo_set
+    codeowners_fixture <<<'* @acme/product'
+    teams_exist product
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .owner.team)" = "product" ]
+    [ "$(rec .owner.source)" = "codeowners" ]
+}
+
+# newspack-subscription-migrations on github.a8c.com: two * rules, the first
+# naming a team that does not exist there.
+@test "a CODEOWNERS team that does not exist is reported, and the last * rule wins" {
+    repo_set
+    codeowners_fixture <<'EOF'
+# Owners
+* @acme/launch-and-infrastructure
+* @acme/product
+EOF
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "product" ]
+    [ "$(rec .owner.source)" = "codeowners" ]
+    [ "$(rec '.owner.codeowners_missing | join(",")')" = "launch-and-infrastructure" ]
+    rec '.risks[] | select(.id == "codeowners_team_missing") | .detail' | grep -qF '@acme/launch-and-infrastructure'
+}
+
+@test "without a * rule the team owning the most paths wins" {
+    repo_set
+    codeowners_fixture <<'EOF'
+/src/ @acme/core
+/docs/ @acme/writers
+/tests/ @acme/core @someone
+EOF
+    teams_exist core writers
+    run_audit
+    [ "$(rec .owner.team)" = "core" ]
+    [ "$(rec .owner.source)" = "codeowners" ]
+}
+
+@test "CODEOWNERS at the root is read when .github has none" {
+    repo_set
+    codeowners_fixture CODEOWNERS <<<'* @acme/product'
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "product" ]
+}
+
+# cmp on github.a8c.com: no CODEOWNERS, and recent commits come from
+# members of a small team, plus org-wide teams everyone belongs to.
+@test "recent committers' team is a lower-confidence candidate" {
+    repo_set
+    commits_fixture alice alice bob 'dependabot[bot]' carol
+    committer_teams_fixture 'alice=ads:8,developer:480' 'bob=ads:8,developer:480' 'carol=developer:480,web:12'
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .owner.team)" = "ads" ]
+    [ "$(rec .owner.source)" = "committers" ]
+    [ "$(rec '.owner.candidates | index("developer")')" = "null" ]
+    [ "$(rec '.owner.candidates | index("web") != null')" = "true" ]
+}
+
+@test "a bot is never counted as a committer" {
+    repo_set
+    commits_fixture 'dependabot[bot]' 'dependabot[bot]' alice
+    committer_teams_fixture 'alice=web:12'
+    run_audit
+    [ "$(rec .owner.team)" = "web" ]
+    grep -F 'CommitterTeams' "$GH_STUB_LOG" | grep -vqF 'dependabot'
+}
+
+@test "CODEOWNERS whose teams all do not exist falls back to committers" {
+    repo_set
+    codeowners_fixture <<<'* @acme/gone'
+    commits_fixture alice
+    committer_teams_fixture 'alice=web:12'
+    run_audit
+    [ "$(rec .owner.team)" = "web" ]
+    [ "$(rec .owner.source)" = "committers" ]
+    [ "$(rec '.owner.codeowners_missing | join(",")')" = "gone" ]
+}
+
+@test "a readable repository team grant wins over CODEOWNERS" {
+    repo_set
+    fixture GET_repos_acme_widgets_teams_per_page_100 <<<'[{"slug":"everyone","permission":"push"},{"slug":"squad","permission":"maintain"}]'
+    codeowners_fixture <<<'* @acme/product'
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "squad" ]
+    [ "$(rec .owner.source)" = "grant" ]
+    [ "$(log_count contents)" -eq 0 ]
+}
+
+@test "with no grant, CODEOWNERS or committers the owner stays unmapped" {
+    repo_set
+    run_audit
+    [ "$(rec .owner.team)" = "null" ]
+    [ "$(rec .owner.source)" = "unmapped" ]
+}
+
+@test "an org sweep that found an owner reads no CODEOWNERS" {
+    org_fixtures
+    team_fixtures '[{"slug":"small","size":3}]' '{}'
+    run "$SCRIPT" --org acme --out-dir "$OUT" --format jsonl --max-team-size 100
+    [ "$(rec .owner.source)" = "team-index" ]
+    [ "$(log_count contents)" -eq 0 ]
+    [ "$(log_count commits)" -eq 0 ]
+}

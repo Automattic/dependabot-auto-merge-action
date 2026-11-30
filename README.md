@@ -260,6 +260,14 @@ The run exits 1 when it cannot vouch for its own coverage: the rate brake trippe
 
 With `--org`, the audit guesses an owning team for each repository: the smallest team holding admin or maintain, after dropping bot teams by name and org-wide teams by size (`--max-team-size`, default 25% of the in-scope repositories). Use `--explain-owners` to see why each team was kept or dropped, and [`scripts/audit-team-overrides.tsv`](scripts/audit-team-overrides.tsv) to correct the cases it gets wrong. A repository the heuristic cannot place is reported as unassigned, never guessed.
 
+When no team holds admin or maintain, as on a repository that grants only an org-wide team, the audit falls back in order, and `owner.source` says which answer it used:
+
+- **`grant`.** With `--repo`, the repository's own team list, which needs an admin token. An `--org` run has already read every grant from the team index.
+- **`codeowners`.** The team that owns `*` in `CODEOWNERS` (`.github/`, the root, then `docs/`, the first one found), taking the last `*` rule as GitHub does. Without a `*` rule, the team that owns the most rules.
+- **`committers`.** The team whose members wrote most of the last 30 commits, leaving out bots and teams of more than 25 members. This is a guess from activity, not a grant, and `owner.candidates` lists the next two.
+
+A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missing` and reported as the `codeowners_team_missing` risk, since GitHub silently requests no review from it. A secret team you are not in looks the same as a missing one.
+
 
 ## Inputs
 
