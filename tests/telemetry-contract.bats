@@ -62,8 +62,18 @@ only_problem() {
     reject pr-as-integer
     # Two problems here on purpose: the schema type and the shared-index
     # collision. Both are the same mistake seen from two directions.
+    [ "$(grep -c '^  - ' <<<"$output")" -eq 2 ]
     grep -qF 'field pr is integer, schema says string' <<<"$output"
     grep -qF 'but string in feature:ai_review, which shares this index' <<<"$output"
+}
+
+@test "fractional compatibility-threshold and age-days values pass" {
+    # Both inputs are type: number in the workflow, so a caller can set
+    # age-days: 0.5 or compatibility-threshold: 85.5, and the gates honor it.
+    # The events that report them must not be rejected.
+    run node "$VALIDATE" "$FIXTURES/fractional-thresholds.json"
+    [ "$status" -eq 0 ]
+    grep -q 'No problems found.' <<<"$output"
 }
 
 # --- fields the endpoint allowlist would refuse ---------------------------

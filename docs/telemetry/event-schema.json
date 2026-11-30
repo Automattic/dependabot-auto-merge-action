@@ -72,11 +72,11 @@
     "cvss_effective":     { "type": "number", "required": false, "minimum": 0.1, "maximum": 10, "destination": "properties", "note": "Present only when the score was usable. Never 0." },
     "cvss_threshold":     { "type": "number", "required": false, "destination": "properties" },
     "compat_score":       { "type": "integer", "required": false, "minimum": 1, "maximum": 100, "destination": "properties", "note": "Present only when a usable score exists. Gate 3 treats 0 as missing data, so 0 never reaches this field." },
-    "compat_threshold":   { "type": "integer", "required": false, "destination": "properties" },
+    "compat_threshold":   { "type": "number", "required": false, "destination": "properties", "note": "Number, not integer. The compatibility-threshold input is type: number, so a caller can set 85.5 and Gate 3 honors it." },
     "compat_dependency":  { "type": "string", "required": false, "destination": "properties", "note": "The direct dependency that decided Gate 3, meaning the lowest scoring one on a pass or a rejection, and the first unscored one when no score was usable." },
 
     "merge_method":       { "type": "string", "required": false, "enum": ["squash", "merge", "rebase"], "destination": "properties" },
-    "age_days_config":    { "type": "integer", "required": false, "destination": "properties" },
+    "age_days_config":    { "type": "number", "required": false, "destination": "properties", "note": "Number, not integer. The age-days input is type: number, so a caller can set 0.5 and the scheduled job honors it." },
     "pr_age_days":        { "type": "number", "required": false, "destination": "properties" },
 
     "fast_track_actor":   { "type": "string", "required": false, "destination": "properties", "note": "The login that enabled auto-merge, from auto_merge.enabled_by on the pulls API. Already recorded publicly in the audit comment on the PR." },

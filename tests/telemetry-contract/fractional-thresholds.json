@@ -1,0 +1,31 @@
+{
+  "fractional_compat_threshold": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "below_compat_threshold",
+    "job": "evaluate_pr",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/1",
+    "event_id": "github.com-1-1-evaluate_pr",
+    "pr": "500",
+    "compat_score": 85,
+    "compat_threshold": 85.5
+  },
+  "fractional_age_days": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "scheduled_merge_merged",
+    "job": "scheduled_merge",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/2",
+    "event_id": "github.com-2-1-scheduled_merge-500",
+    "pr": "500",
+    "pr_head_sha": "0123456789abcdef0123456789abcdef01234567",
+    "pr_age_days": 0.7,
+    "age_days_config": 0.5
+  }
+}
