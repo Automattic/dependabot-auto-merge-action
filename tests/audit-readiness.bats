@@ -2539,3 +2539,86 @@ Updates `zod` from 3.0.0 to 4.0.0' ci)]" \
     run_audit
     [ "$(rec .dependabot_prs.complete)" = "false" ]
 }
+
+# --- failed Dependabot update runs (QAO-935) ----------------------------------
+
+# On github.a8c.com Dependabot runs each update as an Actions run with event
+# dynamic and path dynamic/dependabot/dependabot-updates, read from
+# repos/{repo}/actions/runs?event=dynamic. adflow's run 194545 is one: its
+# Docker update failed because the runner could not reach Docker Hub, so no
+# PR ever opened.
+
+# Dynamic runs, each argument name|conclusion|days-ago|id.
+update_runs_fixture() {
+    printf '%s\n' "$@" | jq -R 'split("|") | {
+        id: (.[3] | tonumber), name: .[0], conclusion: .[1], status: "completed",
+        event: "dynamic", path: "dynamic/dependabot/dependabot-updates",
+        html_url: "https://example.test/actions/runs/\(.[3])",
+        created_at: (now - ((.[2] | tonumber) * 86400) | todate)}' \
+        | jq -s '{total_count: length, workflow_runs: .}' \
+        | fixture GET_repos_acme_widgets_actions_runs_event_dynamic_per_page_100
+}
+
+@test "a Dependabot update run that failed in the last 14 days is flagged" {
+    repo_set
+    update_runs_fixture 'docker in /build - Update #969|failure|1|197299' \
+        'github_actions in /. - Update #970|success|1|197300' \
+        'docker in /build - Update #935|failure|3|194545'
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec '.update_runs.failed | map(.job) | join(",")')" = "docker in /build" ]
+    [ "$(rec '.update_runs.failed[0].failures')" -eq 2 ]
+    [ "$(rec '.update_runs.failed[0].latest_conclusion')" = "failure" ]
+    [ "$(rec '.update_runs.failed[0].latest_run')" = "https://example.test/actions/runs/197299" ]
+    [ "$(rec '.risks[] | select(.id == "dependabot_update_runs_failing") | .severity')" = "high" ]
+    rec '.risks[] | select(.id == "dependabot_update_runs_failing") | .detail' | grep -qF 'docker in /build'
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "a failure older than 14 days is not flagged" {
+    repo_set
+    update_runs_fixture 'go_modules in /. - Update #830|failure|20|187289'
+    run_audit
+    [ "$(rec '.update_runs.failed | length')" -eq 0 ]
+    [ "$(rec '.risks | map(.id) | index("dependabot_update_runs_failing")')" = "null" ]
+}
+
+@test "a job that failed and then succeeded is flagged at medium" {
+    repo_set
+    update_runs_fixture 'npm_and_yarn in / - Update #12|success|1|12' 'npm_and_yarn in / - Update #11|failure|4|11'
+    run_audit
+    [ "$(rec '.update_runs.failed[0].latest_conclusion')" = "success" ]
+    [ "$(rec '.risks[] | select(.id == "dependabot_update_runs_failing") | .severity')" = "medium" ]
+}
+
+# A security update job names its packages, and on github-enterprise-mcp
+# that list changed on every run. Grouped by full name, one failing npm job
+# read as seven jobs failing once each.
+@test "security update jobs are grouped by ecosystem and directory" {
+    repo_set
+    update_runs_fixture 'go_modules in /. for golang.org/x/crypto - Update #830|failure|2|1' \
+        'go_modules in /. for github.com/go-chi/chi/v5 - Update #831|failure|2|2' \
+        'npm_and_yarn in /. for hono, hono, vite - Update #12|failure|1|3' \
+        'npm_and_yarn in /. for hono, vite - Update #13|failure|0|4'
+    run_audit
+    [ "$(rec '.update_runs.failed | map(.job) | join(",")')" = "go_modules in /.,npm_and_yarn in /." ]
+    [ "$(rec '.update_runs.failed | map(.failures) | join(",")')" = "2,2" ]
+    [ "$(rec '.update_runs.failed[1].latest_run')" = "https://example.test/actions/runs/4" ]
+}
+
+@test "other dynamic runs are not Dependabot update runs" {
+    repo_set
+    jq -n '{total_count: 1, workflow_runs: [{id: 5, name: "CodeQL", conclusion: "failure", event: "dynamic",
+             path: "dynamic/github-code-scanning/codeql", html_url: "x", created_at: (now | todate)}]}' \
+        | fixture GET_repos_acme_widgets_actions_runs_event_dynamic_per_page_100
+    run_audit
+    [ "$(rec '.update_runs.failed | length')" -eq 0 ]
+}
+
+@test "unreadable update runs are unknown and change nothing" {
+    repo_set
+    fixture GET_repos_acme_widgets_actions_runs_event_dynamic_per_page_100.err <<<'gh: Not Found (HTTP 404)'
+    run_audit
+    [ "$(rec .update_runs.status)" = "unknown" ]
+    [ "$(rec .verdict)" = "ready" ]
+}

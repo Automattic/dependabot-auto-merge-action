@@ -1039,7 +1039,7 @@ probe_repo() {
     local repo=$1 node branch enc out summary
     local checks_status="" checks_detail="" config_status="" config_detail="" manifest_count=""
     local token_status="" token_detail=""
-    local sec_status="" sec_detail="" graph="" owner="" prs=""
+    local sec_status="" sec_detail="" graph="" owner="" prs="" runs=""
 
     node=$(jq -c --arg r "$repo" 'select(.nameWithOwner == $r)' "$AUDIT_WORK/nodes.jsonl" | head -1)
     if [[ -z $node ]]; then
@@ -1209,6 +1209,39 @@ probe_repo() {
         fi
     fi
 
+    # --- did Dependabot's own update runs fail? -------------------------------
+    #
+    # Dependabot runs each update job as an Actions run with event dynamic
+    # and path dynamic/dependabot/dependabot-updates. A job that fails opens
+    # no PR, so an ecosystem whose registry the runner cannot reach gets
+    # alerts and never a fix. adflow's Docker and Go jobs on github.a8c.com
+    # failed that way. Runs are grouped by ecosystem and directory, the run
+    # name without its " - Update #N" suffix or the " for <packages>" a
+    # security update adds, over the last UPDATE_RUN_DAYS days.
+    if out=$(api_rest "repos/$repo/actions/runs?event=dynamic&per_page=100"); then
+        runs=$(jq -c --argjson days "$UPDATE_RUN_DAYS" '
+            (now - $days * 86400) as $since
+            # The page holds every dynamic run, so it is complete only when it
+            # is short or reaches back past the window.
+            | ((.workflow_runs | length) < 100
+               or (.workflow_runs | last | .created_at | fromdateiso8601) < $since) as $complete
+            | [.workflow_runs[]
+               | select(.path == "dynamic/dependabot/dependabot-updates")
+               | select((.created_at | fromdateiso8601) >= $since)
+               | . + {job: (.name | sub(" - Update #[0-9]+$"; "") | sub(" for .*$"; ""))}]
+            | {status: "ok", days: $days,
+               complete: $complete,
+               failed: (group_by(.job)
+                        | map(sort_by(.created_at) | reverse
+                              | {job: .[0].job,
+                                 failures: (map(select(.conclusion == "failure")) | length),
+                                 latest_conclusion: .[0].conclusion,
+                                 latest_run: .[0].html_url})
+                        | map(select(.failures > 0))
+                        | sort_by(.job))}' <<<"$out" 2>/dev/null) || runs=""
+    fi
+    [[ -n $runs ]] || runs='{"status":"unknown"}'
+
     # --- does the dependency graph see the lockfiles? -------------------------
     #
     # Only asked when the root holds a lockfile of an ecosystem the workflow
@@ -1334,6 +1367,7 @@ probe_repo() {
         --arg cs "$checks_status" --arg cd "$checks_detail" \
         --arg gs "$config_status" --arg gd "$config_detail" --arg mc "$manifest_count" \
         --arg ss "$sec_status" --arg sd "$sec_detail" --arg graph "$graph" --arg owner "$owner" --arg prs "$prs" \
+        --arg runs "$runs" \
         '{repo: $r}
          + (if $cs == "" then {} else {required_checks: {status: $cs, detail: $cd, source: "rest"}} end)
          + (if $gs == "" then {} else
@@ -1346,7 +1380,8 @@ probe_repo() {
          + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)
          + (if $graph == "" then {} else {dependency_graph: ($graph | fromjson)} end)
          + (if $owner == "" then {} else {owner: ($owner | fromjson)} end)
-         + (if $prs == "" then {} else {dependabot_prs: ($prs | fromjson)} end)'
+         + (if $prs == "" then {} else {dependabot_prs: ($prs | fromjson)} end)
+         + (if $runs == "" then {} else {update_runs: ($runs | fromjson)} end)'
 }
 
 phase_narrow() {
@@ -1961,6 +1996,15 @@ assemble() {
                  severity: (if $fixes | any(.severity | IN("HIGH", "CRITICAL")) then "high" else "medium" end),
                  detail: "\(.failing | length) open Dependabot PR(s) fail \(if .required_known then "required" else "their" end) checks, holding back \($fixes | length) open alert fix(es), \($fixes | map(select(.severity | IN("HIGH", "CRITICAL"))) | length) high or critical: \(.by_check | to_entries | map("\(.key) (\(.value | map("#\(.)") | join(", ")))") | join("; "))"}])
 
+          # Dependabot update jobs that failed. High while a job still fails,
+          # since that ecosystem gets no PR at all.
+          | .update_runs = ($nr.update_runs // {status: "unknown"}) + {failed: ($nr.update_runs.failed // [])}
+          | .update_runs as $u
+          | .risks += ([$u | select((.failed | length) > 0)
+              | {id: "dependabot_update_runs_failing",
+                 severity: (if .failed | any(.latest_conclusion == "failure") then "high" else "medium" end),
+                 detail: "Dependabot update runs failed in the last \(.days) days, so these updates opened no PR: \(.failed | map("\(.job) (\(.failures) failed, latest \(.latest_conclusion), \(.latest_run))") | join("; "))"}])
+
           # Verdict, in this order so `unknown` can never be laundered into `fail`.
           | . as $rec
           | ([$rec.checks | to_entries[] | select(.value.status == "fail") | .key]) as $blockers
@@ -2218,6 +2262,8 @@ MAX_OWNER_CANDIDATES=3
 # not an owner. On github.a8c.com the teams every cmp committer shares hold
 # 250 to 600 members; the owning team holds 8.
 COMMITTER_TEAM_MAX_MEMBERS=25
+# How far back to look for failed Dependabot update runs.
+UPDATE_RUN_DAYS=14
 FORMATS=""
 OUT_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dependabot-auto-merge/audit"
 FROM_JSONL=""
