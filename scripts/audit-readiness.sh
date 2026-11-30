@@ -971,12 +971,17 @@ owner_fallback() {
     if [[ -n $text ]]; then
         local rules=""
         # One {pattern, teams} per rule, comments dropped, teams as org/slug.
+        # A team becomes part of an API path, so only GitHub's own name
+        # characters pass: gh api expands {owner} and {repo} in a path, and
+        # ../ would leave the teams endpoint.
         rules=$(jq -Rsc '
             split("\n")
             | map(sub("(^|\\s)#.*$"; "") | [splits("\\s+")] | map(select(length > 0)))
             | map(select(length > 1)
                   | {pattern: .[0],
-                     teams: (.[1:] | map(select(test("^@[^/]+/.+$")) | ltrimstr("@")))})' <<<"$text")
+                     teams: (.[1:] | map(select(test("^@[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$"))
+                                         | select(test("/\\.\\.?$") | not)
+                                         | ltrimstr("@")))})' <<<"$text")
         while read -r ref; do
             [[ -n $ref ]] || continue
             org=${ref%%/*}

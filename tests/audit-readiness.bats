@@ -2622,3 +2622,22 @@ update_runs_fixture() {
     [ "$(rec .update_runs.status)" = "unknown" ]
     [ "$(rec .verdict)" = "ready" ]
 }
+
+# A CODEOWNERS entry becomes part of an API path. gh api expands {owner} and
+# {repo} there, and ../ would leave the teams endpoint, so an entry outside
+# GitHub's team name characters is never looked up.
+@test "a CODEOWNERS team outside GitHub's name characters never reaches an API path" {
+    repo_set
+    codeowners_fixture <<'EOF'
+* @acme/../../repos/acme/secret
+* @{owner}/{repo}
+* @acme/product
+EOF
+    teams_exist product
+    run_audit
+    [ "$(rec .owner.team)" = "product" ]
+    [ "$(grep -cF -- 'teams/..' "$GH_STUB_LOG" || true)" -eq 0 ]
+    [ "$(grep -cF -- 'orgs/{owner}' "$GH_STUB_LOG" || true)" -eq 0 ]
+    [ "$(grep -cF -- 'orgs/acme/teams/product' "$GH_STUB_LOG" || true)" -eq 1 ]
+    [ "$(rec '.owner.codeowners_missing | length')" -eq 0 ]
+}
