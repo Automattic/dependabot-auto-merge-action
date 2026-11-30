@@ -117,7 +117,7 @@ Every write is a non-GET `gh api` call routed through `bootstrap.sh`'s `mutate` 
 ## 8. Command sketch
 
 ```
-dependabot-directories.phar <owner/repo> [--dry-run] [--detect-only] [--include <dir>]... [--enable-version-updates] [--paths-from-file <f>]
+dependabot-directories.phar <owner/repo> [--dry-run] [--detect-only] [--include <dir>]... [--enable-version-updates] [--paths-from-file <f>] [--existing-config <f>] [--format=text|json]
 ```
 
 Standalone PHP command — PSR-4 under `Automattic\DependabotDirectories\` in `src/`, laid out in pipeline order (Console, Pipeline, Report, Detection, Glob, Config, Source), shipped as a PHAR attached to the release so nothing compiled is committed — later invoked as one idempotent step of `scripts/bootstrap.sh` (QAO-640); adopts its conventions (`mutate` funnel for every write, `CHANGED`/`OK`/`WARN`/`PROBLEM` line items, exit 0 clean / 1 problems / 2 usage). Pipeline: resolve branch → fetch tree (truncation fallback) → filter/exclude → per-ecosystem detection → desired pairs → read existing config → coverage diff → render blocks → dry-run diff or branch + PR → summary.

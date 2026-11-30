@@ -136,7 +136,7 @@ php bin/dependabot-directories owner/repo
 From v1.6 onward it is also attached to the [release](../../releases) as a single `dependabot-directories.phar`, alongside its `sha256`. That drops the Composer step:
 
 ```bash
-gh release download v1.9 --pattern 'dependabot-directories.phar*'
+gh release download v1.9.1 --pattern 'dependabot-directories.phar*'
 shasum -a 256 -c dependabot-directories.phar.sha256
 chmod +x dependabot-directories.phar
 ./dependabot-directories.phar owner/repo --dry-run
@@ -156,6 +156,19 @@ Detection is remote. It reads the file list from the git trees API plus a handfu
 | `--enable-version-updates` | Emit the full house template instead of the security-only default |
 | `--allow-full-clone` | Permit a full clone when the server refuses a blobless one |
 | `--force` | Proceed past the sanity cap of 50 mappings |
+| `--format=json` | Print one JSON document on stdout instead of the report. Needs `--dry-run` or `--detect-only`. From v1.9.1 |
+
+`--format=json` is for scripts, such as the platform-workflows audit. The document carries:
+
+- `schema_version`, now `1`. Renaming or removing a field bumps it.
+- `repository`, the `owner/repo` given.
+- `mode`, `detect-only` or `dry-run`, and `exit_code`, which matches the process exit code.
+- `detected` and `missing`, each a list of `{ecosystem, directory, glob, members}`. `missing` is the gap a real run would append. It is `null` when the run stopped before reading the config, as `--detect-only` and a refused config do.
+- `config`, with `path`, `present`, `proposed` and `diff`. `proposed` and `diff` are `null` when nothing is missing. `config` itself is `null` when the run never read the file.
+- `notes` and `failures`. A grouped note carries every directory, not the five the text report prints.
+- `summary`, the same counts as the text report's last line.
+
+Failures still go to stderr as text. Exit 2 prints no document: the run never started.
 
 Generated entries carry `open-pull-requests-limit: 0` by default. That gives Dependabot's **security** updates the directory mapping they need while raising no scheduled version-update PRs — the mapping is the point, the noise is not. `--enable-version-updates` opts in to the full template.
 

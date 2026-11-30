@@ -21,6 +21,7 @@ use Automattic\DependabotDirectories\Detection\NpmDetector;
 use Automattic\DependabotDirectories\Detection\Paths;
 use Automattic\DependabotDirectories\Exception\FatalException;
 use Automattic\DependabotDirectories\Exception\TruncatedTreeException;
+use Automattic\DependabotDirectories\Report\JsonReport;
 use Automattic\DependabotDirectories\Report\Reporter;
 use Automattic\DependabotDirectories\Source\ConfigSource;
 use Automattic\DependabotDirectories\Source\Execer;
@@ -53,8 +54,42 @@ final class Pipeline
     public static function run(Options $options, $out, $errOut, ?Execer $exec = null): int
     {
         $exec ??= new RealExec();
-        $reporter = new Reporter($out, $errOut);
+        $report = new JsonReport($options->repository, $options->detectOnly ? 'detect-only' : 'dry-run');
 
+        if (Options::FORMAT_JSON !== $options->format) {
+            return self::execute($options, $out, $errOut, $exec, new Reporter($out, $errOut), $report);
+        }
+
+        // The text report goes to a buffer nobody reads, so stdout carries
+        // the JSON document alone. Failures still reach stderr, for a human
+        // reading a CI log.
+        $buffer = fopen('php://memory', 'r+b');
+        if (false === $buffer) {
+            fwrite($errOut, "error: cannot open an in-memory stream\n");
+
+            return 2;
+        }
+
+        $reporter = new Reporter($buffer, $errOut);
+        $code = self::execute($options, $buffer, $errOut, $exec, $reporter, $report);
+        fclose($buffer);
+
+        // Exit 2 means the run never started (gh missing or the repository
+        // unreachable), and its message is already on stderr. There is no
+        // decision to report.
+        if (2 !== $code) {
+            fwrite($out, $report->render($reporter, $code));
+        }
+
+        return $code;
+    }
+
+    /**
+     * @param resource $out
+     * @param resource $errOut
+     */
+    private static function execute(Options $options, $out, $errOut, Execer $exec, Reporter $reporter, JsonReport $report): int
+    {
         // Pick the sources once; nothing downstream knows which mode this is.
         // --paths-from-file swaps in the fixture tree and, without
         // --existing-config, an absent config — offline runs never touch the
@@ -129,8 +164,12 @@ final class Pipeline
         DeferredDetector::report($split->kept, $reporter);
 
         $blocks = Grouper::group($pairs, $rawNpm, $rawComposer, $reporter);
+        $report->detected = $blocks;
 
         if ([] === $blocks) {
+            if (!$options->detectOnly) {
+                $report->missing = [];
+            }
             $reporter->note(sprintf(
                 'no npm, composer or github-actions manifests detected in %s',
                 $options->repository,
@@ -201,7 +240,11 @@ final class Pipeline
             }
         }
 
+        $report->configRead = true;
+        $report->configPresent = $present;
+
         $missing = Planner::planMissing($blocks, $entries, $reporter);
+        $report->missing = $missing;
         foreach (CoverageParser::staleNotes($entries, $pairs) as $note) {
             $reporter->note($note);
         }
@@ -227,13 +270,26 @@ final class Pipeline
         );
 
         // Printing a diff is not a mutation, so it runs in both modes. Seeing
-        // exactly what landed is as useful after the fact as before it.
-        //
+        // exactly what landed is as useful after the fact as before it. The
+        // diff is rendered into a buffer first so the JSON report can carry
+        // it too.
+        $report->proposed = $proposal->proposed;
+        $diff = fopen('php://memory', 'r+b');
+        if (false === $diff) {
+            $reporter->fail('cannot open an in-memory stream for the diff');
+
+            return 1;
+        }
         // Always a real exec: the diff rendering must come from the same
         // external `diff` the transcripts were captured with, and it is not
         // part of the gh call budget the write path counts.
+        UnifiedDiff::render($proposal, new RealExec(), $diff, $errOut);
+        rewind($diff);
+        $report->diff = (string) stream_get_contents($diff);
+        fclose($diff);
+
         $reporter->blankLine();
-        UnifiedDiff::render($proposal, new RealExec(), $out, $errOut);
+        fwrite($out, $report->diff);
         $reporter->blankLine();
 
         // The offline seams describe a repository read from disk. There is no

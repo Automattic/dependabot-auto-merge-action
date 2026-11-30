@@ -115,3 +115,14 @@ jobs:
                       --detect-only \
                       | diff - tests/Fixtures/golden/detect-mixed-monorepo.txt
               shell: bash
+
+            - name: Check the PHAR's JSON report matches the source
+              # Each run's exit code counts, so two empty outputs cannot pass
+              # the diff by matching.
+              run: |
+                  args=(acme/widgets --paths-from-file tests/Fixtures/trees/mixed-monorepo.paths --detect-only --format=json)
+                  ./bin/dependabot-directories.phar "${args[@]}" > "$RUNNER_TEMP/phar.json"
+                  php bin/dependabot-directories "${args[@]}" > "$RUNNER_TEMP/source.json"
+                  php -r 'json_decode(stream_get_contents(STDIN), flags: JSON_THROW_ON_ERROR);' < "$RUNNER_TEMP/phar.json"
+                  diff "$RUNNER_TEMP/phar.json" "$RUNNER_TEMP/source.json"
+              shell: bash

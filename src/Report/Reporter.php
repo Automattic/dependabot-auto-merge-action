@@ -40,6 +40,21 @@ final class Reporter
     public int $failCount = 0;
 
     /**
+     * Every note as written, for the JSON report. A grouped note carries all
+     * of its directories here, not the printed sample.
+     *
+     * @var list<array{message: string, directories: list<string>}>
+     */
+    public array $notes = [];
+
+    /**
+     * Every failure message as written, for the JSON report.
+     *
+     * @var list<string>
+     */
+    public array $failures = [];
+
+    /**
      * @param resource $out    everything but failures
      * @param resource $errOut failures, matching the original stdout/stderr split
      */
@@ -95,8 +110,7 @@ final class Reporter
      */
     public function note(string $message): void
     {
-        fwrite($this->out, "!  {$message}\n");
-        ++$this->noteCount;
+        $this->writeNote($message, []);
     }
 
     /**
@@ -106,6 +120,7 @@ final class Reporter
     {
         fwrite($this->errOut, "✗  {$message}\n");
         ++$this->failCount;
+        $this->failures[] = $message;
     }
 
     /**
@@ -130,7 +145,10 @@ final class Reporter
             return;
         }
 
-        $this->note(sprintf('%d %s %s', $count, Paths::plural($count, 'directory', 'directories'), $summary));
+        $this->writeNote(
+            sprintf('%d %s %s', $count, Paths::plural($count, 'directory', 'directories'), $summary),
+            $directories,
+        );
 
         foreach (array_slice($directories, 0, self::NOTE_SAMPLE) as $directory) {
             fwrite($this->out, "     {$directory}\n");
@@ -138,6 +156,16 @@ final class Reporter
         if ($count > self::NOTE_SAMPLE) {
             fwrite($this->out, sprintf("     ... and %d more\n", $count - self::NOTE_SAMPLE));
         }
+    }
+
+    /**
+     * @param list<string> $directories
+     */
+    private function writeNote(string $message, array $directories): void
+    {
+        fwrite($this->out, "!  {$message}\n");
+        ++$this->noteCount;
+        $this->notes[] = ['message' => $message, 'directories' => $directories];
     }
 
     /**

@@ -66,7 +66,8 @@ final class DetectDirectoriesCommand extends Command
             ->addOption('force', null, InputOption::VALUE_NONE, 'proceed past the sanity cap of 50 mapped pairs')
             ->addOption('allow-full-clone', null, InputOption::VALUE_NONE, 'when the git trees API truncates and the server refuses a blobless clone, fall back to a full clone; off by default because the repositories that truncate are exactly the ones too large to clone whole')
             ->addOption('paths-from-file', null, InputOption::VALUE_REQUIRED, 'read the repository file list from file, one path per line, instead of calling the API; blob contents are read from <file-without-extension>.blobs/<path> — offline testing seam')
-            ->addOption('existing-config', null, InputOption::VALUE_REQUIRED, 'read the current .github/dependabot.yml from file instead of the API — offline testing seam');
+            ->addOption('existing-config', null, InputOption::VALUE_REQUIRED, 'read the current .github/dependabot.yml from file instead of the API — offline testing seam')
+            ->addOption('format', null, InputOption::VALUE_REQUIRED, 'text, or json for one JSON document on stdout in place of the report; json needs --dry-run or --detect-only', Options::FORMAT_TEXT);
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
@@ -134,6 +135,17 @@ final class DetectDirectoriesCommand extends Command
             throw new FatalException('--paths-from-file and --existing-config describe a repository from disk — combine them with --dry-run or --detect-only');
         }
 
+        $format = self::stringOption($input, 'format') ?? Options::FORMAT_TEXT;
+        if (!in_array($format, [Options::FORMAT_TEXT, Options::FORMAT_JSON], true)) {
+            throw new UsageException(sprintf("invalid format '%s' — expected text or json", $format));
+        }
+
+        // A write run's report is the pull request it opens. The JSON report
+        // describes a decision, and only the read-only modes stop at one.
+        if (Options::FORMAT_JSON === $format && !$dryRun && !$detectOnly) {
+            throw new UsageException('--format=json needs --dry-run or --detect-only');
+        }
+
         return new Options(
             repository: $repository,
             dryRun: $dryRun,
@@ -144,6 +156,7 @@ final class DetectDirectoriesCommand extends Command
             include: $include,
             pathsFromFile: $pathsFromFile,
             existingConfigFile: $existingConfig,
+            format: $format,
         );
     }
 
