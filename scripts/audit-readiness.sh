@@ -878,6 +878,7 @@ probe_repo() {
     local repo=$1 node branch enc out summary
     local checks_status="" checks_detail="" config_status="" config_detail="" manifest_count=""
     local token_status="" token_detail=""
+    local sec_status="" sec_detail=""
 
     node=$(jq -c --arg r "$repo" 'select(.nameWithOwner == $r)' "$AUDIT_WORK/nodes.jsonl" | head -1)
     if [[ -z $node ]]; then
@@ -995,6 +996,37 @@ probe_repo() {
         fi
     fi
 
+    # --- will Dependabot open security PRs at all? -----------------------------
+    #
+    # Security updates are what open a security PR. Turning alerts on does
+    # not turn them on, and with them off the workflow never has a PR to
+    # evaluate. The endpoint answers an admin token only: on github.a8c.com
+    # a token with push gets a 404 on every repo, including ones where the
+    # setting is on, so any error is unknown, never fail.
+    if ! out=$(api_rest "repos/$repo/automated-security-fixes"); then
+        sec_status=unknown
+        sec_detail="cannot read the security updates setting; it needs an admin token, and without one a 404 does not mean off"
+    else
+        case $(jq -r 'if .enabled != true then "off" elif .paused == true then "paused" else "on" end' <<<"$out" 2>/dev/null) in
+            on)
+                sec_status=pass
+                sec_detail="Dependabot security updates are enabled"
+                ;;
+            paused)
+                sec_status=fail
+                sec_detail="Dependabot security updates are paused, so no security PR opens (Settings > Advanced Security)"
+                ;;
+            off)
+                sec_status=fail
+                sec_detail="Dependabot security updates are disabled, so no security PR opens (Settings > Advanced Security)"
+                ;;
+            *)
+                sec_status=unknown
+                sec_detail="cannot parse the security updates setting"
+                ;;
+        esac
+    fi
+
     # --- is an alerts credential actually wired up? ---------------------------
     #
     # GITHUB_TOKEN cannot read the Dependabot alerts API under any
@@ -1070,6 +1102,7 @@ probe_repo() {
         --arg ts "$token_status" --arg td "$token_detail" --arg tn "$want_secret" \
         --arg cs "$checks_status" --arg cd "$checks_detail" \
         --arg gs "$config_status" --arg gd "$config_detail" --arg mc "$manifest_count" \
+        --arg ss "$sec_status" --arg sd "$sec_detail" \
         '{repo: $r}
          + (if $cs == "" then {} else {required_checks: {status: $cs, detail: $cd, source: "rest"}} end)
          + (if $gs == "" then {} else
@@ -1078,7 +1111,8 @@ probe_repo() {
             end)
          + (if $ts == "" then {} else
               {alerts_token: {status: $ts, detail: $td, source: "rest", secret: $tn}}
-            end)'
+            end)
+         + (if $ss == "" then {} else {security_updates: {status: $ss, detail: $sd, source: "rest"}} end)'
 }
 
 phase_narrow() {
@@ -1454,6 +1488,13 @@ assemble() {
                     check("fail"; "Dependabot vulnerability alerts are disabled (Settings > Advanced Security)"; "graphql")
                   end),
 
+                security_updates: (
+                  if ($nr.security_updates == null) then
+                    check("unknown"; "this repository was not probed, so the security updates setting was not read"; "rest")
+                  else
+                    check($nr.security_updates.status; $nr.security_updates.detail; "rest")
+                  end),
+
                 dependabot_config: (
                   if ($n.depYml != null) then
                     check("pass"; ".github/dependabot.yml present (\($n.depYml.byteSize) bytes)"; "graphql")
@@ -1630,9 +1671,9 @@ assemble() {
           | . as $rec
           | ([$rec.checks | to_entries[] | select(.value.status == "fail") | .key]) as $blockers
           | ([$rec.checks | to_entries[] | select(.value.status == "unknown") | .key]) as $unknowns
-          # bootstrap.sh fixes these four. The alerts token is deliberately not
+          # bootstrap.sh fixes these five. The alerts token is deliberately not
           # among them: it is one central secret, not per-repo work.
-          | (["auto_merge", "labels", "vuln_alerts", "required_checks"]) as $bootstrappable
+          | (["auto_merge", "labels", "vuln_alerts", "security_updates", "required_checks"]) as $bootstrappable
           | $rec + {
               adoption: (
                 if ($rec.caller.present | not) then "not-adopted"
@@ -1819,11 +1860,11 @@ render_summary() {
 }
 
 render_csv() {
-    printf 'repo,verdict,team,wave_band,wave_score,auto_merge,required_checks,labels,vuln_alerts,dependabot_config,caller_workflow,merge_method,merge_mode,blockers,risks\n'
+    printf 'repo,verdict,team,wave_band,wave_score,auto_merge,required_checks,labels,vuln_alerts,security_updates,dependabot_config,caller_workflow,merge_method,merge_mode,blockers,risks\n'
     jq -r '
         [.repo, .verdict, (.owner.team // ""), .wave.band, .wave.score,
          .checks.auto_merge.status, .checks.required_checks.status, .checks.labels.status,
-         .checks.vuln_alerts.status, .checks.dependabot_config.status,
+         .checks.vuln_alerts.status, .checks.security_updates.status, .checks.dependabot_config.status,
          .checks.caller_workflow.status, .checks.merge_method.status,
          (.caller.merge_mode.mode // ""),
          (.blockers | join(" ")), (.risks | map(.id) | join(" "))]

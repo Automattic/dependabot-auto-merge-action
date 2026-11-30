@@ -30,6 +30,8 @@ Steps:
      (reports only; existing branch protection is never modified)
   4. Create or update the three labels the workflow depends on
   5. Enable Dependabot vulnerability alerts
+  6. Enable Dependabot security updates, which open the security PRs this
+     workflow evaluates (turning alerts on does not turn these on)
 
   Steps 1 to 3 serve the scheduled merge. A repository whose caller sets
   merge-mode: human-only merges nothing on its own, and preflight only warns
@@ -375,6 +377,35 @@ step_vuln_alerts() {
     fi
 }
 
+# Security updates are what make Dependabot open a security PR at all, and
+# turning alerts on does not turn them on. They need alerts, so this runs
+# after step_vuln_alerts. 200 carries enabled and paused. A 404 is what a
+# token without admin sees whether the setting is on or off, so it falls
+# through to the PUT, which refuses with the real error.
+step_security_updates() {
+    local out state
+    if out=$(gh api "repos/$REPO/automated-security-fixes" 2>&1); then
+        if ! state=$(jq -r 'if .enabled != true then "off" elif .paused == true then "paused" else "on" end' <<<"$out"); then
+            fail "dependabot security updates: cannot parse the setting"
+            return 1
+        fi
+        if [[ $state == on ]]; then
+            ok "dependabot security updates: already enabled"
+            return 0
+        fi
+        if [[ $state == paused ]]; then
+            mutate "dependabot security updates: enable (paused)" PUT "repos/$REPO/automated-security-fixes"
+        else
+            mutate "dependabot security updates: enable" PUT "repos/$REPO/automated-security-fixes"
+        fi
+    elif grep -q "HTTP 404" <<<"$out"; then
+        mutate "dependabot security updates: enable" PUT "repos/$REPO/automated-security-fixes"
+    else
+        fail "dependabot security updates: $(head -c 300 <<<"$out")"
+        return 1
+    fi
+}
+
 # --- main ---------------------------------------------------------------------
 
 REPO=""
@@ -436,6 +467,7 @@ step_ruleset || FAILED_STEPS="$FAILED_STEPS required-checks"
 step_push_restrictions || FAILED_STEPS="$FAILED_STEPS push-restrictions"
 step_labels || FAILED_STEPS="$FAILED_STEPS labels"
 step_vuln_alerts || FAILED_STEPS="$FAILED_STEPS vulnerability-alerts"
+step_security_updates || FAILED_STEPS="$FAILED_STEPS security-updates"
 
 if [[ $DRY_RUN == true ]]; then
     CHANGED_LABEL="would change"

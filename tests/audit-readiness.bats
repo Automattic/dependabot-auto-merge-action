@@ -75,6 +75,16 @@ secrets_fixture() {
     fixture "GET_repos_${key}_actions_organization_secrets_per_page_100" <<<'{"secrets":[]}'
 }
 
+# The Dependabot security updates setting for repo $2, acme/widgets by
+# default. Readable with an admin token only, so tests that want a pass
+# write one. $1 is the response body.
+security_updates_fixture() {
+    local body='{"enabled":true,"paused":false}' key=${2:-acme/widgets}
+    [[ -z ${1:-} ]] || body=$1
+    key=${key//\//_}
+    fixture "GET_repos_${key}_automated_security_fixes" <<<"$body"
+}
+
 # A repo where every check passes. Tests patch this with a jq expression to
 # break exactly one thing, so a failure names its own cause.
 base_node() {
@@ -120,6 +130,7 @@ repo_set() {
     local patch=${1:-.}
     viewer_fixture
     secrets_fixture
+    security_updates_fixture
     base_node | jq --argjson rl '{"cost":1,"remaining":4999,"resetAt":null}' \
         "{data: {rateLimit: \$rl, r_0: ($patch)}}" | fixture graphql_RepoSet
 }
@@ -128,6 +139,7 @@ repo_set() {
 repo_set_many() {
     viewer_fixture
     secrets_fixture
+    security_updates_fixture
     local out i=0 patch
     out=$(jq -n '{data: {rateLimit: {cost: 1, remaining: 4999, resetAt: null}}}')
     for patch in "$@"; do
@@ -283,6 +295,7 @@ rec() {
 @test "a fail outranks an unknown in the verdict" {
     viewer_fixture
     secrets_fixture
+    security_updates_fixture
     base_node | jq '{data: {rateLimit: {cost: 1, remaining: 4999},
                             r_0: (. * {autoMergeAllowed: false,
                                        hasVulnerabilityAlertsEnabled: null})},
@@ -301,6 +314,7 @@ rec() {
     viewer_fixture
     local r
     for r in acme/gone acme/two acme/three; do secrets_fixture "" "$r"; done
+    for r in acme/two acme/three; do security_updates_fixture "" "$r"; done
     for r in acme/two acme/three; do
         fixture "GET_repos_${r//\//_}_actions_organization_secrets_per_page_100" \
             <<<'{"secrets":[{"name":"QUALITYOPS_DEPENDABOT_ALERTS_TOKEN"}]}'
@@ -2100,4 +2114,63 @@ JSON
     [ "$status" -eq 0 ]
     [ "$(rec .checks.dependabot_config.status)" = "fail" ]
     [[ "$(rec .checks.dependabot_config.detail)" == *"services/api/pom.xml"* ]]
+}
+
+# --- Dependabot security updates (QAO-888) -----------------------------------
+
+# Without security updates Dependabot never opens a security PR, so the
+# workflow has nothing to evaluate. The setting is read from
+# repos/{repo}/automated-security-fixes, which answers an admin token only.
+
+@test "security updates enabled passes" {
+    repo_set
+    run_audit
+    [ "$status" -eq 0 ]
+    [ "$(rec .checks.security_updates.status)" = "pass" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "security updates disabled fails, and bootstrap.sh fixes it" {
+    repo_set
+    security_updates_fixture '{"enabled":false,"paused":false}'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "fail" ]
+    [ "$(rec .verdict)" = "blocked" ]
+    [ "$(rec '.remediation.bootstrap_fixes | index("security_updates") != null')" = "true" ]
+}
+
+@test "security updates paused fails and says so" {
+    repo_set
+    security_updates_fixture '{"enabled":true,"paused":true}'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "fail" ]
+    rec .checks.security_updates.detail | grep -qF -- 'paused'
+}
+
+# Observed on github.a8c.com: a token with push but not admin gets a 404 on
+# every repo, including ones whose security updates are on. A 404 cannot be
+# told apart from "off", so it is unknown, never fail.
+@test "security updates unreadable is unknown, not fail" {
+    repo_set
+    rm -f "$GH_STUB_DIR/GET_repos_acme_widgets_automated_security_fixes"
+    fixture GET_repos_acme_widgets_automated_security_fixes.err <<<'gh: Not Found (HTTP 404)'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "unknown" ]
+    rec .checks.security_updates.detail | grep -qF -- 'admin'
+    [ "$(rec '.blockers | index("security_updates")')" = "null" ]
+}
+
+@test "security updates still count in human-only mode" {
+    repo_set "$(with_input merge-mode human-only)"
+    security_updates_fixture '{"enabled":false,"paused":false}'
+    run_audit
+    [ "$(rec .checks.security_updates.status)" = "fail" ]
+    [ "$(rec .verdict)" = "blocked" ]
+}
+
+@test "the csv reports security updates" {
+    repo_set
+    run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --format csv
+    [ "$status" -eq 0 ]
+    grep -qF -- 'security_updates' <<<"$output"
 }
