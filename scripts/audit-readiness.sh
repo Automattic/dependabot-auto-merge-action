@@ -921,7 +921,7 @@ phase_activity() {
 # as a GraphQL document. userLogins narrows to teams holding every login
 # given, so each committer gets an alias of its own.
 query_committer_teams() {
-    local org=$1 i=0 login count
+    local org=$1 i=0 login="" count=""
     printf 'query CommitterTeams {\n'
     while IFS=$'\t' read -r login count; do
         [[ -n $login ]] || continue
@@ -943,7 +943,9 @@ query_committer_teams() {
 # A CODEOWNERS team the org does not have is listed in codeowners_missing
 # whatever the outcome, since it silently drops review requests.
 owner_fallback() {
-    local repo=$1 out text="" path pick missing="[]" exists="[]" ref slug org
+    # Every local starts set. Bash 4 and later treat a bare `local x` as
+    # unbound under set -u, though the bash 3.2 that macOS ships does not.
+    local repo=$1 out="" text="" path="" pick="" missing="[]" exists="[]" ref="" slug="" org=""
     if [[ -z $ORG ]] && out=$(api_rest "repos/$repo/teams?per_page=100"); then
         pick=$(jq -c --arg ex " $EXCLUDE_TEAMS " '
             [.[] | select(.permission == "admin" or .permission == "maintain")
@@ -967,7 +969,7 @@ owner_fallback() {
     done
 
     if [[ -n $text ]]; then
-        local rules
+        local rules=""
         # One {pattern, teams} per rule, comments dropped, teams as org/slug.
         rules=$(jq -Rsc '
             split("\n")
@@ -1002,7 +1004,7 @@ owner_fallback() {
         fi
     fi
 
-    local committers doc
+    local committers="" doc=""
     if out=$(api_rest "repos/$repo/commits?per_page=30") &&
         committers=$(jq -r '
             [.[] | .author | select(. != null and .type == "User" and (.login | endswith("[bot]") | not)) | .login]
