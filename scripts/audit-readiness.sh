@@ -33,7 +33,8 @@ Every check reports one of four states:
   pass      configured
   fail      positively observed as not configured
   unknown   your token cannot see it — NOT the same as fail
-  na        the repo has no npm or Composer manifest, so the check cannot apply
+  na        the repo has no dependency manifest Dependabot reads and no open alert,
+            so the check cannot apply
 
 A repo is `ready` only when nothing failed and nothing is unknown.
 
@@ -964,18 +965,18 @@ probe_repo() {
             config_detail="the file tree is truncated; run bin/dependabot-directories to map this repo"
         else
             local manifests nested
-            manifests=$(jq -r '
+            manifests=$(jq -r --arg re "$MANIFEST_RE" '
                 [.tree[]
                  | select(.type == "blob")
-                 | select(.path | test("(^|/)(package|composer)\\.json$"))
+                 | select(.path | test("(^|/)(" + $re + ")$"))
                  | select(.path | test("(^|/)(node_modules|vendor|bower_components|\\.git)/") | not)
                  | select(.path | test("(^|/)(fixtures|__fixtures__|testdata|examples|example|dist|build|\\.next|coverage)/") | not)
                  | .path]
                 | length' <<<"$out" 2>/dev/null)
-            nested=$(jq -r '
+            nested=$(jq -r --arg re "$MANIFEST_RE" '
                 [.tree[]
                  | select(.type == "blob")
-                 | select(.path | test("/(package|composer)\\.json$"))
+                 | select(.path | test("/(" + $re + ")$"))
                  | select(.path | test("(^|/)(node_modules|vendor|bower_components|\\.git)/") | not)
                  | select(.path | test("(^|/)(fixtures|__fixtures__|testdata|examples|example|dist|build|\\.next|coverage)/") | not)
                  | .path]
@@ -983,10 +984,10 @@ probe_repo() {
             manifest_count=${manifests:-0}
             if [[ ${manifests:-0} -eq 0 ]]; then
                 config_status=na
-                config_detail="no npm or Composer manifest anywhere in the repository"
+                config_detail="no dependency manifest Dependabot reads anywhere in the repository"
             elif [[ -n $nested ]]; then
                 config_status=fail
-                config_detail="manifests outside the root need explicit directory mappings (e.g. $nested); run bin/dependabot-directories"
+                config_detail="manifests outside the root need explicit directory mappings (e.g. $nested); run bin/dependabot-directories for npm and Composer, and add the others to dependabot.yml by hand"
             else
                 config_status=pass
                 config_detail="no config needed; every manifest is at the root, which Dependabot covers by default"
@@ -1142,6 +1143,7 @@ assemble() {
         --slurpfile activity_in "$WORK/activity.json" \
         --arg merge_method "$MERGE_METHOD" \
         --arg planned_mode "$MERGE_MODE" \
+        --arg manifest_re "$MANIFEST_RE" \
         --arg ft "$FAST_TRACK_LABEL" \
         --arg pend "$PENDING_LABEL" \
         --arg sirt "$REVIEW_LABEL" \
@@ -1176,7 +1178,7 @@ assemble() {
             (($n.root.entries // []) | map(select(.type == "blob") | .name));
 
         def has_manifest($n):
-            (manifests($n) | any(. == "package.json" or . == "composer.json"));
+            (manifests($n) | any(test("^(" + $manifest_re + ")$")));
 
         # Caller workflow. Refuse to reason about a shape we cannot see, and
         # name the refusal, rather than calling an unparsed file broken.
@@ -1353,7 +1355,8 @@ assemble() {
           | ($write_access != null) as $trusted
           | narrow_for($repo) as $nr_early
           | (has_manifest($n)
-             or (($nr_early.dependabot_config.manifest_count // 0) > 0)) as $manifest
+             or (($nr_early.dependabot_config.manifest_count // 0) > 0)
+             or (($n.openAlerts.totalCount // 0) > 0)) as $manifest
           | (($n.depYml != null) or ($n.depYaml != null)) as $any_config
           | ($manifest or $any_config) as $applicable
           | (($n.defaultBranchRef.rules.nodes // [])
@@ -1855,6 +1858,8 @@ FILTER_STATUS=""
 FILTER_WAVE=""
 MERGE_METHOD="squash"
 MERGE_MODE=""
+# Manifest file names for the Dependabot ecosystems that have an advisory database.
+MANIFEST_RE='package\.json|composer\.json|pom\.xml|build\.gradle(\.kts)?|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.py|Gemfile|go\.mod|Cargo\.toml|mix\.exs|pubspec\.yaml|[^/]+\.csproj|packages\.config|Package\.swift'
 FAST_TRACK_LABEL="security-fast-track"
 PENDING_LABEL="auto-merge-pending"
 REVIEW_LABEL="sirt-review-required"
