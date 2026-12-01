@@ -117,8 +117,11 @@ step_block() {
 }
 
 @test "the App token is minted with the pinned action" {
+    # Pinned to a full commit SHA with its release in a comment, the shape
+    # Dependabot updates. Not one exact SHA, or every bump of the action
+    # fails this test until someone edits it.
     run step_block app-token
-    grep -qF 'uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0' <<<"$output"
+    grep -qE '^ +uses: actions/create-github-app-token@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$output"
 }
 
 @test "the App token reads Dependabot alerts in this repository only" {
