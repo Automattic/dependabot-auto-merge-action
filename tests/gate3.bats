@@ -218,6 +218,7 @@ gate3() {
     gate3 indirect "$(dependencies "$(dependency dependencyType=indirect compatScore:=0)")"
     [ "$(out pass)" = "false" ]
     [[ $(out reason) == *"changes package.json, but fetch-metadata lists only indirect"* ]]
+    [ "$(out unavailable-reason)" = "indirect_manifest_change" ]
 }
 
 @test "a manifest with no patch fails closed" {
@@ -228,6 +229,7 @@ gate3() {
     [ "$(out available)" = "false" ]
     [[ $(out reason) == *"GitHub sent no diff for package.json"* ]]
     [[ $(out reason) != *package-lock.json* ]]
+    [ "$(out unavailable-reason)" = "manifest_diff_missing" ]
 }
 
 @test "a failed files lookup fails closed" {
@@ -237,6 +239,7 @@ gate3() {
     [ "$(out pass)" = "false" ]
     [ "$(out available)" = "false" ]
     [[ $(out reason) == *"changed files in the PR could not be read"* ]]
+    [ "$(out unavailable-reason)" = "pr_files_unreadable" ]
 }
 
 @test "an unreadable files response fails closed" {
@@ -247,6 +250,7 @@ gate3() {
         [ "$status" -eq 0 ]
         [ "$(out pass)" = "false" ]
         [[ $(out reason) == *"could not be read"* ]]
+        [ "$(out unavailable-reason)" = "pr_files_unreadable" ]
     done
 }
 
@@ -259,6 +263,7 @@ gate3() {
     gate3 direct:production "$(dependencies "$(dependency compatScore:=95)")"
     [ "$(out pass)" = "false" ]
     [[ $(out reason) == *minimist* ]]
+    [ "$(out unavailable-reason)" = "unlisted_direct_changes" ]
 }
 
 # --- the threshold ----------------------------------------------------------
@@ -376,4 +381,36 @@ gate3() {
     grep -qxF 'GH_TOKEN: ${{ github.token }}' <<<"$env"
     grep -qxF 'GH_ENTERPRISE_TOKEN: ${{ github.token }}' <<<"$env"
     grep -qxF 'PR_NUMBER: ${{ github.event.pull_request.number }}' <<<"$env"
+}
+
+# --- the reason telemetry reports (QAO-778) ----------------------------------
+
+@test "an unavailable score says why, and a usable one says nothing" {
+    # The code goes to unavailable-reason. reason stays empty, since the
+    # routing comment prints it to a person and has its own sentence here.
+    run gate3 direct:production "$(dependencies "$(dependency compatScore:=0)")"
+    [ "$(out unavailable-reason)" = "no_usable_score" ]
+    [ "$(out reason)" = "" ]
+    : >"$GITHUB_OUTPUT"
+    run gate3 direct:production 'not json'
+    [ "$(out unavailable-reason)" = "metadata_unreadable" ]
+    [ "$(out reason)" = "" ]
+    : >"$GITHUB_OUTPUT"
+    run gate3 direct:production '[]'
+    [ "$(out unavailable-reason)" = "no_direct_dependencies" ]
+    [ "$(out reason)" = "" ]
+    : >"$GITHUB_OUTPUT"
+    run gate3 direct:production "$(dependencies "$(dependency compatScore:=90)")"
+    [ "$(out available)" = "true" ]
+    [ "$(out unavailable-reason)" = "" ]
+}
+
+@test "every code Gate 3 writes is declared for compat_unavailable" {
+    declared=$(jq -r '.fail_reasons.compat_unavailable[]' "$BATS_TEST_DIRNAME/../docs/telemetry/event-schema.json")
+    codes=$( { extract_run gate3 | grep -oE 'fail_closed [a-z_]+' | cut -d' ' -f2
+               extract_run gate3 | grep -oE 'unavailable-reason=[a-z_]+' | cut -d= -f2; } | sort -u)
+    [ "$(wc -l <<<"$codes")" -eq 7 ]
+    while read -r code; do
+        grep -qxF "$code" <<<"$declared"
+    done <<<"$codes"
 }

@@ -48,11 +48,11 @@ permissions:
 # github.a8c.com only. SecEx runners read egress rules from this file, not from
 # the workflow it calls. github.com ignores it.
 env:
-    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com'
+    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'
 
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.9
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.10
         permissions:
             pull-requests: write
             contents: write
@@ -62,6 +62,8 @@ jobs:
         secrets:
             app-client-id: ${{ secrets.DEPENDABOT_APP_CLIENT_ID }}
             app-private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
+            telemetry-endpoint: ${{ secrets.DEPENDABOT_TELEMETRY_ENDPOINT }}
+            telemetry-token: ${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}
 ```
 
 `GITHUB_TOKEN` cannot read Dependabot alerts, so pass a GitHub App that can. The workflow mints a short-lived token from it on each run. See [When the token cannot read Dependabot alerts](#when-the-token-cannot-read-dependabot-alerts) for the App's setup, and for the `token` secret, which still works.
@@ -69,7 +71,7 @@ jobs:
 Pin to the commit SHA a release tag points at, with the tag in a trailing comment — the same way this repo pins third-party actions. Tags name releases; they are not pinning targets, and none of them float. Resolve the SHA with:
 
 ```bash
-gh api repos/Automattic/dependabot-auto-merge-action/commits/v1.9 --jq .sha
+gh api repos/Automattic/dependabot-auto-merge-action/commits/v1.10 --jq .sha
 ```
 
 On GitHub Enterprise Server, set `GH_HOST` first, for example `export GH_HOST=github.a8c.com`. Every `gh` command in this README then talks to that host.
@@ -136,7 +138,7 @@ php bin/dependabot-directories owner/repo
 From v1.6 onward it is also attached to the [release](../../releases) as a single `dependabot-directories.phar`, alongside its `sha256`. That drops the Composer step:
 
 ```bash
-gh release download v1.9.1 --pattern 'dependabot-directories.phar*'
+gh release download v1.10 --pattern 'dependabot-directories.phar*'
 shasum -a 256 -c dependabot-directories.phar.sha256
 chmod +x dependabot-directories.phar
 ./dependabot-directories.phar owner/repo --dry-run
@@ -253,7 +255,7 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 9. Classic branch protection does not restrict who can push to the default branch, or allows the GitHub Actions app when it does.
 10. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
 
-It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, and a caller with neither `review-team` nor `review-users`.
+It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, or passes `telemetry-token` without listing `public-api.wordpress.com`, and a caller with neither `review-team` nor `review-users`.
 
 For a repository with open Dependabot PRs, the audit reads the checks on each one and lists those failing a required check under `dependabot_prs.failing`, with the open alerts each PR would fix. An alert counts when Dependabot linked it to the PR, or when the PR's title or body says it updates the alert's package, since a grouped version update fixes alerts without being linked to them. `dependabot_prs.by_check` groups the PRs by failing check. The same check failing on every PR points at the repository rather than any one dependency. When the default branch names no required check, every failing check counts and `required_known` is false. The audit reads the first 50 PRs and the first 100 open alerts, and `complete` is false when there are more. Any such PR is reported as the `dependabot_prs_failing` risk, `high` when it would fix a high or critical alert.
 
@@ -310,6 +312,8 @@ A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missin
 | `app-client-id` | No | Client ID of a GitHub App with **Dependabot alerts: Read**. With `app-private-key`, the Gate 1 alerts lookup mints a token from the App, scoped to the calling repository, and uses it ahead of `token`. Pass it from an Actions secret. From v1.8. |
 | `app-private-key` | No | Private key of that App. Pass it from an Actions secret. From v1.8. |
 | `token` | No | Token used to read Dependabot alerts, by the Gate 1 alerts lookup, when no App is passed. `GITHUB_TOKEN` cannot read Dependabot alerts here, so any repository with indirect dependencies needs the App or this secret. A fine-grained token needs **Dependabot alerts: Read** only. Falls back to `GITHUB_TOKEN` when not passed. |
+| `telemetry-endpoint` | No | URL each telemetry event is sent to. With `telemetry-token`. Without both, events go to the job log and summary only. Pass it from an organisation Actions secret. From v1.10. |
+| `telemetry-token` | No | Token for `telemetry-endpoint`, sent in the `X-Dependabot-Auto-Merge-Token` header. Pass it from an organisation Actions secret. From v1.10. |
 
 ## Customisation examples
 
@@ -402,7 +406,7 @@ A PAT, or a fine-grained token with **Dependabot alerts: Read** on the target re
 ```yaml
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.9
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.10
         permissions:
             pull-requests: write
             contents: write
@@ -528,6 +532,24 @@ on:
 `workflow_run` runs on the default branch, so it builds what the merge just landed. It also fires after runs that merged nothing, so check `github.event.workflow_run.conclusion` or the commit if that matters. A PR a person merges, or one GitHub merges after a person enabled auto-merge, starts `push` workflows as usual.
 
 Limits of the evidence: any other workflow in your repo that holds `statuses: write` and uses `GITHUB_TOKEN` also writes as `github-actions[bot]`, so it could write this context. Only people who can already change workflows can set that up.
+
+## Telemetry
+
+Each job ends with a "Record telemetry" step. It builds one event per job, or one per PR from the scheduled merge, to the contract in [`docs/telemetry/`](docs/telemetry/schema.md), and writes it to the job log, on a line starting `telemetry: `, and to the job summary.
+
+An event is sent only when the caller passes both `telemetry-endpoint` and `telemetry-token`. The README caller passes them from the organisation secrets `DEPENDABOT_TELEMETRY_ENDPOINT` and `DEPENDABOT_TELEMETRY_TOKEN`, so a repo sends telemetry once its organisation has both, and nothing before that. The endpoint is a wpcom REST route that writes each event to Logstash under `feature:dependabot_auto_merge`. Callers pinned before v1.10 must not pass the two secrets, since an older workflow rejects a secret it does not declare.
+
+Each event is posted with `curl --max-time 10 --retry 2`. The log shows the HTTP status of each send and nothing else, never the response body or the token. Every event carries an `event_id`, and the endpoint drops one it has already written, so a retried send is counted once. A re-run has a new run attempt, so its events count.
+
+The step runs whatever the job's result, so a failed run is still counted, and it can never fail the job, even when the endpoint is down or rejects the event.
+
+On github.a8c.com, SecEx runners send nothing to a host the caller does not list in `SECEX_EGRESS_RULES`, so the caller lists `public-api.wordpress.com`. The audit reports a caller that passes `telemetry-token` without that host as the `telemetry_unreachable` risk.
+
+To turn telemetry off for one repo, leave the two secrets out of its caller.
+
+Every event carries the caller's `merge-mode` as `merge_mode`. In `human-only` mode a preflight finding is a `preflight_warn` with the same reason, `auto_merge_disabled` or `no_required_checks`, that fails preflight in `unattended` mode. A mode other than the two is a `preflight_fail` with `invalid_merge_mode`, and its event carries no `merge_mode`. A scheduled run in `human-only` mode skips preflight and the scheduled merge, so it records nothing.
+
+To check an event against the contract, copy it from the log into a file as `{"name": <event>}` and run `node docs/telemetry/validate.mjs <file>`.
 
 ## Security notes
 

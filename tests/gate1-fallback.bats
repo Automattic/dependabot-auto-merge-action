@@ -551,3 +551,11 @@ no_match() {
     log_has_call 'pr edit' '--add-label sirt-review-required' '--remove-label auto-merge-pending'
     log_has_call 'pr comment' 'unavailable'
 }
+
+# --- what telemetry reports (QAO-778) ----------------------------------------
+
+@test "a matching alert reports the advisory it matched" {
+    alerts_fixture "$(alert score:=9.8)"
+    fallback false "$LODASH"
+    [ "$(out ghsa)" = "GHSA-aaaa-bbbb-cccc" ]
+}
