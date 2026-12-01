@@ -65,7 +65,7 @@ final class DetectDirectoriesCommand extends Command
             ->addOption('enable-version-updates', null, InputOption::VALUE_NONE, 'emit the full house template (open-pull-requests-limit 10 plus minor/patch grouping) instead of the security-only default of 0')
             ->addOption('force', null, InputOption::VALUE_NONE, 'proceed past the sanity cap of 50 mapped pairs')
             ->addOption('allow-full-clone', null, InputOption::VALUE_NONE, 'when the git trees API truncates and the server refuses a blobless clone, fall back to a full clone; off by default because the repositories that truncate are exactly the ones too large to clone whole')
-            ->addOption('paths-from-file', null, InputOption::VALUE_REQUIRED, 'read the repository file list from file, one path per line, instead of calling the API; blob contents are read from <file-without-extension>.blobs/<path> — offline testing seam')
+            ->addOption('paths-from-file', null, InputOption::VALUE_REQUIRED, 'read the repository file list from file, one path per line, instead of calling the API; blob contents are read from <file-without-extension>.blobs/<path>, and a listed workspace file with no blob there fails the run — offline testing seam')
             ->addOption('existing-config', null, InputOption::VALUE_REQUIRED, 'read the current .github/dependabot.yml from file instead of the API — offline testing seam')
             ->addOption('format', null, InputOption::VALUE_REQUIRED, 'text, or json for one JSON document on stdout in place of the report; json needs --dry-run or --detect-only', Options::FORMAT_TEXT);
     }

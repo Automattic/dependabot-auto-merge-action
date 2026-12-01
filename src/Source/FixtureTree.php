@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Automattic\DependabotDirectories\Source;
 
 use Automattic\DependabotDirectories\Detection\Paths;
+use Automattic\DependabotDirectories\Exception\MissingBlobException;
 
 /**
  * The offline TreeSource behind `--paths-from-file`.
  *
  * The file list comes from a text file, one path per line, and blob contents
- * from the sibling `<file-without-extension>.blobs/` directory.
+ * from the sibling `<file-without-extension>.blobs/` directory. A listed file
+ * the detector reads must have a blob there.
  */
 final readonly class FixtureTree implements TreeSource
 {
@@ -64,10 +66,21 @@ final readonly class FixtureTree implements TreeSource
         return Paths::sortedUnique($paths);
     }
 
+    /**
+     * A file the path list does not name is absent, as on GitHub. One it does
+     * name but the blobs directory lacks is an error, since its contents are
+     * unknown, not empty.
+     *
+     * @throws MissingBlobException
+     */
     public function readBlob(string $path): ?string
     {
         $file = $this->blobDir().'/'.$path;
         if (!is_file($file)) {
+            if (in_array($path, $this->listPaths(), true)) {
+                throw new MissingBlobException($path, $this->pathsFile, $file);
+            }
+
             return null;
         }
 
