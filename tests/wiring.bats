@@ -289,14 +289,17 @@ job_block() {
     grep -qF "(inputs.event-name == 'schedule' && inputs.merge-mode != 'human-only') ||" <<<"$block"
 }
 
-# The mode may decide whether label-pending comments (QAO-842), and nothing
-# else in evaluate-pr. The job, every gate, both labels and the recorded
-# verdict run the same in both modes, so no `if:` in the job reads the mode,
-# and the only place it reaches is label-pending's env.
+# The mode may decide whether label-pending comments (QAO-842), and the
+# telemetry step reports it. Nothing else in evaluate-pr reads it. The job,
+# every gate, both labels and the recorded verdict run the same in both modes,
+# so no `if:` in the job reads the mode.
 @test "the gates run whatever the merge mode" {
     block=$(job_block evaluate-pr)
-    [ "$(grep -cF 'merge-mode' <<<"$block")" -eq 1 ]
+    # Two readers: label-pending, to decide whether to comment, and the
+    # telemetry step, to report the mode.
+    [ "$(grep -cF 'merge-mode' <<<"$block")" -eq 2 ]
     grep -qxF 'MERGE_MODE: ${{ inputs.merge-mode }}' <<<"$(extract_key label-pending env)"
+    grep -qxF 'MERGE_MODE: ${{ inputs.merge-mode }}' <<<"$(extract_key telemetry-evaluate env)"
     # The job condition, and every step condition in the job.
     ! grep -E '^ +if:' <<<"$block" | grep -qiE 'merge-mode|merge_mode'
     ids=$(sed -n 's/^ *id: //p' <<<"$block")

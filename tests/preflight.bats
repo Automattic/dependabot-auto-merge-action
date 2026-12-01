@@ -26,6 +26,8 @@ setup() {
     export GITHUB_REPOSITORY="acme/widgets"
     export GITHUB_SERVER_URL="https://github.com"
     export MERGE_MODE=unattended
+    export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/output"
+    : >"$GITHUB_OUTPUT"
     export GH_STUB_DIR="$BATS_TEST_TMPDIR/fixtures"
     export GH_STUB_LOG="$BATS_TEST_TMPDIR/gh-calls.log"
     mkdir -p "$GH_STUB_DIR"
@@ -164,6 +166,8 @@ preflight_step() {
     [ "$status" -eq 0 ]
     [[ $output == *"::warning::Preflight: 'Allow auto-merge' is disabled"* ]]
     [[ $output != *"::error::"* ]]
+    [ "$(out outcome)" = "preflight_warn" ]
+    [ "$(out reason)" = "auto_merge_disabled" ]
 }
 
 @test "human-only warns, rather than fails, when no check is required" {
@@ -173,6 +177,8 @@ preflight_step() {
     [ "$status" -eq 0 ]
     [[ $output == *"::warning::Preflight: default branch 'main' has no ruleset-based required status checks"* ]]
     [[ $output != *"::error::"* ]]
+    [ "$(out outcome)" = "preflight_warn" ]
+    [ "$(out reason)" = "no_required_checks" ]
 }
 
 @test "an unrecognised merge mode fails before any API call" {
@@ -181,4 +187,44 @@ preflight_step() {
     [ "$status" -eq 1 ]
     [[ $output == *"::error::Preflight: merge-mode is 'human_only'. Expected unattended or human-only."* ]]
     [ ! -s "$GH_STUB_LOG" ]
+    [ "$(out outcome)" = "preflight_fail" ]
+    [ "$(out reason)" = "invalid_merge_mode" ]
+}
+
+# --- what telemetry reports (QAO-778) ----------------------------------------
+
+@test "a clean preflight reports preflight_pass and no reason" {
+    rules_fixture "$(ruleset_rule sandbox-ci)"
+    run preflight_step
+    [ "$status" -eq 0 ]
+    [ "$(out outcome)" = "preflight_pass" ]
+    [ "$(out reason)" = "" ]
+}
+
+@test "the first failure is the reason, and outranks a warning" {
+    printf '%s' '{"allow_auto_merge":false,"default_branch":"main"}' >"$GH_STUB_DIR/GET_repos_acme_widgets"
+    branch_with_summary false false >"$GH_STUB_DIR/$BRANCH_KEY"
+    run preflight_step
+    [ "$status" -eq 1 ]
+    [ "$(out outcome)" = "preflight_fail" ]
+    [ "$(out reason)" = "auto_merge_disabled" ]
+}
+
+@test "an unreadable protection is a warning with its reason" {
+    # A host whose branch response carries no .protection summary, and a
+    # token the admin-only endpoint refuses.
+    branch_fixture '{"name":"main","protected":true}'
+    run preflight_step
+    [ "$status" -eq 0 ]
+    [ "$(out outcome)" = "preflight_warn" ]
+    [ "$(out reason)" = "classic_protection_unverifiable" ]
+}
+
+@test "unreadable repository metadata fails with its reason" {
+    rm "$GH_STUB_DIR/GET_repos_acme_widgets"
+    echo "gh: HTTP 404" >"$GH_STUB_DIR/GET_repos_acme_widgets.err"
+    run preflight_step
+    [ "$status" -eq 1 ]
+    [ "$(out outcome)" = "preflight_fail" ]
+    [ "$(out reason)" = "repo_metadata_unreadable" ]
 }

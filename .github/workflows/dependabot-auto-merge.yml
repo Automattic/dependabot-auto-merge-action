@@ -9,6 +9,12 @@ on:
             app-private-key:
                 description: 'Private key of the GitHub App named by app-client-id. Pass it from an Actions secret.'
                 required: false
+            telemetry-endpoint:
+                description: 'URL the workflow sends one telemetry event to per job, and per PR from the scheduled job. With telemetry-token. Without both, events go to the job summary only. Pass it from an organisation Actions secret.'
+                required: false
+            telemetry-token:
+                description: 'Token for telemetry-endpoint, sent in the X-Dependabot-Auto-Merge-Token header. Pass it from an organisation Actions secret.'
+                required: false
             token:
                 description: 'Token that can read Dependabot alerts, used by the Gate 1 alerts lookup when no App is passed. GITHUB_TOKEN cannot read Dependabot alerts here, so any repository with indirect dependencies needs the App or this secret. A fine-grained token needs Dependabot alerts read only. Falls back to GITHUB_TOKEN when not passed.'
                 required: false
@@ -78,10 +84,11 @@ permissions:
 # host not listed in SECEX_EGRESS_RULES. They read it from the workflow the run
 # started from, which is the caller, so this copy does not open anything. Each
 # caller sets the same value, as in the README. Without the badges host,
-# fetch-metadata reads every Gate 3 compatibility score as 0. github.com
+# fetch-metadata reads every Gate 3 compatibility score as 0, and without
+# public-api.wordpress.com no telemetry event leaves the runner. github.com
 # ignores it.
 env:
-    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com'
+    SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'
 
 jobs:
     # Verifies the repo is actually configured for auto-merge before either
@@ -107,12 +114,19 @@ jobs:
               id: preflight-checks
               run: |
                   FAIL=0
+                  # Telemetry reports one reason per run, the first of each
+                  # kind. A failure outranks a warning.
+                  FAIL_REASON=""
+                  WARN_REASON=""
+                  fail_with() { FAIL=1; [ -n "$FAIL_REASON" ] || FAIL_REASON=$1; }
+                  warn_with() { [ -n "$WARN_REASON" ] || WARN_REASON=$1; }
                   DOCS="$GITHUB_SERVER_URL/Automattic/dependabot-auto-merge-action#usage"
 
                   case "$MERGE_MODE" in
                       unattended | human-only) ;;
                       *)
                           echo "::error::Preflight: merge-mode is '$MERGE_MODE'. Expected unattended or human-only."
+                          { echo "outcome=preflight_fail"; echo "reason=invalid_merge_mode"; } >> "$GITHUB_OUTPUT"
                           exit 1
                           ;;
                   esac
@@ -121,12 +135,15 @@ jobs:
                   # human-only mode the workflow merges nothing, and a person
                   # sees CI before merging, so a finding is a warning there.
                   # Failing would stop the gates and the review routing too.
+                  # Called as problem <reason> <message>, where the reason is
+                  # the telemetry code in either mode.
                   problem() {
                       if [ "$MERGE_MODE" = human-only ]; then
-                          echo "::warning::$1"
+                          echo "::warning::$2"
+                          warn_with "$1"
                       else
-                          echo "::error::$1"
-                          FAIL=1
+                          echo "::error::$2"
+                          fail_with "$1"
                       fi
                   }
 
@@ -136,6 +153,7 @@ jobs:
                   # (unverifiable). The same call yields the default branch.
                   if ! REPO_JSON=$(gh api "repos/$GITHUB_REPOSITORY" 2>&1); then
                       echo "::error::Preflight: cannot read repository metadata — $(echo "$REPO_JSON" | head -c 300 | tr '\n' ' ')"
+                      { echo "outcome=preflight_fail"; echo "reason=repo_metadata_unreadable"; } >> "$GITHUB_OUTPUT"
                       exit 1
                   fi
 
@@ -147,10 +165,11 @@ jobs:
                           echo "OK: 'Allow auto-merge' is enabled on $GITHUB_REPOSITORY."
                           ;;
                       false)
-                          problem "Preflight: 'Allow auto-merge' is disabled on $GITHUB_REPOSITORY, so gh pr merge --auto cannot work. Enable it under Settings → General → Pull Requests → Allow auto-merge. Setup docs: $DOCS (section '4. Enable auto-merge on the repo (manual alternative)')."
+                          problem auto_merge_disabled "Preflight: 'Allow auto-merge' is disabled on $GITHUB_REPOSITORY, so gh pr merge --auto cannot work. Enable it under Settings → General → Pull Requests → Allow auto-merge. Setup docs: $DOCS (section '4. Enable auto-merge on the repo (manual alternative)')."
                           ;;
                       *)
                           echo "::warning::Preflight: this token cannot see the 'Allow auto-merge' setting (requires push access) — skipping the check. If auto-merge fails later, verify Settings → General → Pull Requests → Allow auto-merge."
+                          warn_with auto_merge_unverifiable
                           ;;
                   esac
 
@@ -166,6 +185,7 @@ jobs:
                       RULESET_CHECKS=$(echo "$RULES_JSON" | jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?] | length' 2>/dev/null || echo 0)
                   else
                       echo "::warning::Preflight: could not read branch rulesets — $(echo "$RULES_JSON" | head -c 300 | tr '\n' ' '). Falling back to classic branch protection check."
+                      warn_with rulesets_unreadable
                   fi
 
                   if [ "$RULESET_CHECKS" -gt 0 ]; then
@@ -185,6 +205,7 @@ jobs:
                           PROTECTED=$(echo "$BRANCH_JSON" | jq -r 'if (.protection.enabled | type) == "boolean" then .protection.enabled else (.protected // false) end')
                       else
                           echo "::warning::Preflight: could not read default branch info — $(echo "$BRANCH_JSON" | head -c 300 | tr '\n' ' '). Skipping the required status checks verification."
+                          warn_with classic_protection_unverifiable
                           PROTECTED="unknown"
                       fi
 
@@ -195,21 +216,89 @@ jobs:
                               if [ "$HAS_CHECKS" = "true" ]; then
                                   echo "OK: classic branch protection on '$DEFAULT_BRANCH' requires status checks."
                               else
-                                  problem "Preflight: branch protection on '$DEFAULT_BRANCH' has no required status checks, so GitHub will never queue an auto-merge. Add at least one required status check via a ruleset (Settings → Rules → Rulesets) or the branch protection rule (Settings → Branches). Setup docs: $DOCS (section '5. Branch protection (manual alternative)')."
+                                  problem no_required_checks "Preflight: branch protection on '$DEFAULT_BRANCH' has no required status checks, so GitHub will never queue an auto-merge. Add at least one required status check via a ruleset (Settings → Rules → Rulesets) or the branch protection rule (Settings → Branches). Setup docs: $DOCS (section '5. Branch protection (manual alternative)')."
                               fi
                           else
                               echo "::warning::Preflight: '$DEFAULT_BRANCH' has classic branch protection, but this token cannot read its details (endpoint requires admin). Assuming required status checks are configured — auto-merge will fail later if they are not. Consider migrating to rulesets, which this check can verify."
+                              warn_with classic_protection_unverifiable
                           fi
                       elif [ "$PROTECTED" = "false" ]; then
-                          problem "Preflight: default branch '$DEFAULT_BRANCH' has no ruleset-based required status checks and no classic branch protection rule. gh pr merge --auto needs at least one required status check to queue against. Add one via a ruleset (Settings → Rules → Rulesets, recommended) or classic branch protection (Settings → Branches). Setup docs: $DOCS (section '5. Branch protection (manual alternative)')."
+                          problem no_required_checks "Preflight: default branch '$DEFAULT_BRANCH' has no ruleset-based required status checks and no classic branch protection rule. gh pr merge --auto needs at least one required status check to queue against. Add one via a ruleset (Settings → Rules → Rulesets, recommended) or classic branch protection (Settings → Branches). Setup docs: $DOCS (section '5. Branch protection (manual alternative)')."
                       fi
                   fi
 
+                  if [ -n "$FAIL_REASON" ]; then
+                      { echo "outcome=preflight_fail"; echo "reason=$FAIL_REASON"; } >> "$GITHUB_OUTPUT"
+                  elif [ -n "$WARN_REASON" ]; then
+                      { echo "outcome=preflight_warn"; echo "reason=$WARN_REASON"; } >> "$GITHUB_OUTPUT"
+                  else
+                      echo "outcome=preflight_pass" >> "$GITHUB_OUTPUT"
+                  fi
                   exit "$FAIL"
               env:
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   GH_TOKEN: ${{ github.token }}
                   GH_ENTERPRISE_TOKEN: ${{ github.token }}
+
+            # always(), so a failed preflight is counted too. continue-on-error,
+            # so telemetry can never fail the job it reports on.
+            - name: Record telemetry
+              id: telemetry-preflight
+              if: always()
+              continue-on-error: true
+              shell: bash
+              run: |
+                  # Each event is built to the contract in
+                  # docs/telemetry/event-schema.json and written to the log and
+                  # the job summary. It is sent only when the caller passes both
+                  # telemetry secrets. A failed send prints the HTTP status and
+                  # nothing else, never the response body or the token, and
+                  # never fails the step.
+                  SEND=false
+                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
+                  emit() {
+                      echo "telemetry: $1"
+                      { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+                      [ "$SEND" = true ] || return 0
+                      local code
+                      code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
+                          --max-time 10 --retry 2 --retry-connrefused \
+                          -H 'Content-Type: application/json' \
+                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                      echo "telemetry: sent, HTTP ${code:-000}"
+                  }
+                  # merge_mode only when it is a mode, so the event for a
+                  # mistyped one still meets the contract. The endpoint drops
+                  # an event_id it has already written, so a retried send is
+                  # not counted twice, and a re-run has a new attempt.
+                  base() {
+                      jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
+                          --arg host "${GITHUB_SERVER_URL#https://}" \
+                          --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg id "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" \
+                          --arg mode "${MERGE_MODE:-}" \
+                          '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
+                            job: $job, repo: $repo, github_host: $host,
+                            ci_provider: "github_actions", build_url: $url,
+                            event_id: "\($host)-\($id)-\($job)"}
+                           + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
+                  }
+                  if [ "$SEND" = true ]; then echo "### Telemetry (sent)"; else echo "### Telemetry (not sent)"; fi >> "$GITHUB_STEP_SUMMARY"
+                  # No outcome means the check step stopped before writing
+                  # one, which only an unexpected error does.
+                  emit "$(jq -c --arg outcome "${OUTCOME:-preflight_fail}" \
+                      --arg reason "${REASON:-repo_metadata_unreadable}" --arg action "$EVENT_ACTION" '
+                      . + {outcome: $outcome, event_action: $action}
+                      + (if $outcome == "preflight_pass" then {} else {fail_reason: $reason} end)
+                      ' <<<"$(base preflight)")"
+              env:
+                  OUTCOME: ${{ steps.preflight-checks.outputs.outcome }}
+                  REASON: ${{ steps.preflight-checks.outputs.reason }}
+                  EVENT_ACTION: ${{ inputs.event-name == 'schedule' && 'schedule' || github.event.action }}
+                  MERGE_MODE: ${{ inputs.merge-mode }}
+                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
+                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
 
     # Runs on every Dependabot PR event. Checks eligibility gates and labels
     # the PR accordingly. The age gate is handled by the scheduled job below.
@@ -270,7 +359,7 @@ jobs:
                       echo "    skip-commit-verification:"
                       echo "        required: true"
                       echo "outputs:"
-                      for out in ghsa-id cvss dependency-type updated-dependencies-json; do
+                      for out in ghsa-id cvss dependency-type updated-dependencies-json dependency-names; do
                           echo "    $out:"
                           echo "        value: ${e}{{ steps.meta.outputs.$out }}"
                       done
@@ -759,15 +848,17 @@ jobs:
               # suite can drive the extracted script with exactly these flags.
               shell: bash
               run: |
-                  # fail_closed REASON: no score covers the PR, so route it to
-                  # review and say why in the routing comment.
+                  # fail_closed CODE REASON: no score covers the PR, so route it
+                  # to review and say why in the routing comment. CODE is the
+                  # declared telemetry reason, REASON the sentence a person reads.
                   fail_closed() {
                       {
                           echo "available=false"
                           echo "pass=false"
-                          echo "reason=$(printf '%s' "$1" | tr -d '\r\n')"
+                          echo "unavailable-reason=$1"
+                          echo "reason=$(printf '%s' "$2" | tr -d '\r\n')"
                       } >> "$GITHUB_OUTPUT"
-                      echo "Gate 3 fails closed: $1."
+                      echo "Gate 3 fails closed: $2."
                       exit 0
                   }
 
@@ -780,7 +871,7 @@ jobs:
                   # direct change fetch-metadata did not list.
                   if ! FILES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" 2>&1); then
                       echo "::warning::Gate 3: could not list the files in PR #$PR_NUMBER. $(echo "$FILES" | head -c 300 | tr '\n' ' ')"
-                      fail_closed "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
+                      fail_closed pr_files_unreadable "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
                   fi
 
                   # A changed line counts as a dependency change when it is a
@@ -829,12 +920,12 @@ jobs:
                                     | select(.name | IN($listed[]) | not) | . + {file: $file}]}
                       ' <<<"$FILES" 2>&1); then
                       echo "::warning::Gate 3: could not read the files in PR #$PR_NUMBER. $(echo "$MANIFESTS" | head -c 300 | tr '\n' ' ')"
-                      fail_closed "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
+                      fail_closed pr_files_unreadable "the changed files in the PR could not be read, so unlisted direct dependency changes cannot be ruled out"
                   fi
 
                   UNPATCHED=$(jq -r '.unpatched | join(", ")' <<<"$MANIFESTS")
                   if [ -n "$UNPATCHED" ]; then
-                      fail_closed "GitHub sent no diff for $UNPATCHED, so unlisted direct dependency changes cannot be ruled out"
+                      fail_closed manifest_diff_missing "GitHub sent no diff for $UNPATCHED, so unlisted direct dependency changes cannot be ruled out"
                   fi
                   UNLISTED=$(jq -r '
                       .unlisted | group_by(.file)
@@ -843,7 +934,7 @@ jobs:
                                    else "\(.name) \(.from) → \(.to)" end) | join(", ")) + ")")
                       | join(" and ")' <<<"$MANIFESTS")
                   if [ -n "$UNLISTED" ]; then
-                      fail_closed "the PR also changes direct dependencies in $UNLISTED, which have no compatibility score"
+                      fail_closed unlisted_direct_changes "the PR also changes direct dependencies in $UNLISTED, which have no compatibility score"
                   fi
 
                   # fetch-metadata sets dependency-type to the most direct type
@@ -859,7 +950,7 @@ jobs:
                   # it fails closed rather than trusting that.
                   CHANGED_MANIFESTS=$(jq -r '.files | join(", ")' <<<"$MANIFESTS")
                   if [ "$DEPENDENCY_TYPE" = "indirect" ] && [ -n "$CHANGED_MANIFESTS" ]; then
-                      fail_closed "the PR changes $CHANGED_MANIFESTS, but fetch-metadata lists only indirect dependencies, so the change could not be matched to a scored dependency"
+                      fail_closed indirect_manifest_change "the PR changes $CHANGED_MANIFESTS, but fetch-metadata lists only indirect dependencies, so the change could not be matched to a scored dependency"
                   fi
                   if [ "$DEPENDENCY_TYPE" = "indirect" ]; then
                       echo "pass=true" >> "$GITHUB_OUTPUT"
@@ -891,8 +982,14 @@ jobs:
                                pass: ($low.score >= $threshold)}
                         end' <<<"$UPDATED_DEPENDENCIES" 2>&1) || [ -z "$RESULT" ]; then
                       echo "::warning::Gate 3: could not read updated-dependencies-json, so no compatibility score is available. $(echo "$RESULT" | head -c 300 | tr '\n' ' ')"
-                      RESULT='{"available": false, "dependency": ""}'
+                      RESULT='{"available": false, "dependency": "", "unreadable": true}'
                   fi
+                  # Why no score was usable, for telemetry. The reason output
+                  # stays the routing comment's sentence, so this is its own.
+                  jq -r 'if .available then empty
+                         elif .unreadable then "unavailable-reason=metadata_unreadable"
+                         elif .dependency == "" then "unavailable-reason=no_direct_dependencies"
+                         else "unavailable-reason=no_usable_score" end' <<<"$RESULT" >> "$GITHUB_OUTPUT"
 
                   # Newlines are stripped because the name goes to $GITHUB_OUTPUT,
                   # where one would start a new output line.
@@ -1218,6 +1315,11 @@ jobs:
                       echo "::warning::Cannot read existing statuses for $HEAD_SHA, so recording ineligibility in case earlier evidence exists. $(echo "$STATUSES" | head -c 300 | tr '\n' ' ')"
                   fi
                   post_status failure "Not eligible for auto-merge at this commit"
+                  # Only a withdrawal of evidence seen to exist counts. An
+                  # unreadable status list is written over just in case.
+                  if [ "${LATEST:-}" = "success" ]; then
+                      echo "withdrawn=true" >> "$GITHUB_OUTPUT"
+                  fi
               env:
                   JOB_STATUS: ${{ job.status }}
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
@@ -1234,6 +1336,190 @@ jobs:
                   echo "Workflow failed for PR $PR_URL"
               env:
                   PR_URL: ${{ github.event.pull_request.html_url }}
+
+            # One event per evaluation. always(), so an evaluation that errored
+            # is counted as evaluate_error rather than lost. continue-on-error,
+            # so telemetry can never fail the job it reports on.
+            - name: Record telemetry
+              id: telemetry-evaluate
+              if: always()
+              continue-on-error: true
+              shell: bash
+              run: |
+                  # Each event is built to the contract in
+                  # docs/telemetry/event-schema.json and written to the log and
+                  # the job summary. It is sent only when the caller passes both
+                  # telemetry secrets. A failed send prints the HTTP status and
+                  # nothing else, never the response body or the token, and
+                  # never fails the step.
+                  SEND=false
+                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
+                  emit() {
+                      echo "telemetry: $1"
+                      { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+                      [ "$SEND" = true ] || return 0
+                      local code
+                      code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
+                          --max-time 10 --retry 2 --retry-connrefused \
+                          -H 'Content-Type: application/json' \
+                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                      echo "telemetry: sent, HTTP ${code:-000}"
+                  }
+                  # merge_mode only when it is a mode, so the event for a
+                  # mistyped one still meets the contract. The endpoint drops
+                  # an event_id it has already written, so a retried send is
+                  # not counted twice, and a re-run has a new attempt.
+                  base() {
+                      jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
+                          --arg host "${GITHUB_SERVER_URL#https://}" \
+                          --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg id "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" \
+                          --arg mode "${MERGE_MODE:-}" \
+                          '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
+                            job: $job, repo: $repo, github_host: $host,
+                            ci_provider: "github_actions", build_url: $url,
+                            event_id: "\($host)-\($id)-\($job)"}
+                           + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
+                  }
+                  if [ "$SEND" = true ]; then echo "### Telemetry (sent)"; else echo "### Telemetry (not sent)"; fi >> "$GITHUB_STEP_SUMMARY"
+
+                  # The first step that failed names the reason. A step that
+                  # never ran reports an empty outcome.
+                  error_reason() {
+                      if   [ "$O_FAST_TRACK" = failure ]; then echo fast_track_read_failed
+                      elif [ "$O_FAST_TRACK_AUDIT" = failure ]; then echo comment_read_failed
+                      elif [ "$O_APP_TOKEN" = failure ]; then echo app_token_mint_failed
+                      elif [ "$O_FALLBACK" = failure ]; then echo alerts_api_failed
+                      elif [[ " $O_META $O_GATE1 $O_CVSS $O_GATE2 $O_GATE3 " == *" failure "* ]]; then echo gate_step_failed
+                      elif [[ " $O_LABEL_REVIEW $O_LABEL_PENDING " == *" failure "* ]]; then echo labeling_failed
+                      elif [ "$O_RECORD" = failure ]; then echo eligibility_write_failed
+                      else echo unknown
+                      fi
+                  }
+
+                  REASON=""
+                  if [ "$JOB_STATUS" != success ]; then
+                      OUTCOME=evaluate_error
+                      REASON=$(error_reason)
+                  elif [ "$FAST_TRACK" = true ]; then
+                      OUTCOME=fast_track
+                  elif [ "$GATE1_PASS" != true ] && [ "$FALLBACK_PASS" != true ]; then
+                      OUTCOME=no_advisory
+                  elif [ "$CVSS_AVAILABLE" != true ]; then
+                      OUTCOME=cvss_unavailable
+                  elif [ "$GATE2_PASS" != true ]; then
+                      OUTCOME=below_cvss_threshold
+                  elif [ "$GATE3_PASS" != true ] && [ "$GATE3_AVAILABLE" = false ]; then
+                      OUTCOME=compat_unavailable
+                      REASON=$GATE3_UNAVAILABLE_REASON
+                  elif [ "$GATE3_PASS" != true ]; then
+                      OUTCOME=below_compat_threshold
+                  else
+                      OUTCOME=pending
+                  fi
+
+                  GATE1_SOURCE=""
+                  if [ "$FALLBACK_PASS" = true ]; then
+                      GATE1_SOURCE=alerts_api
+                  elif [ "$GATE1_PASS" = true ]; then
+                      GATE1_SOURCE=pr_metadata
+                  fi
+
+                  # Which credential the alerts lookup used, only when it ran.
+                  CREDENTIAL=""
+                  if [ -n "$O_FALLBACK" ] && [ "$O_FALLBACK" != skipped ]; then
+                      CREDENTIAL=$ALERTS_CREDENTIAL
+                  fi
+
+                  # A fast-track never ran a gate, so it carries no gate field.
+                  # A field is left out, never sent empty. Numbers are parsed
+                  # only where the step that wrote them vouches for them.
+                  emit "$(jq -c \
+                      --arg outcome "$OUTCOME" --arg reason "$REASON" \
+                      --arg action "$EVENT_ACTION" --arg pr "$PR" --arg sha "$HEAD_SHA" \
+                      --arg actor "$FAST_TRACK_ACTOR" \
+                      --arg ghsa "${FALLBACK_GHSA:-$META_GHSA}" \
+                      --arg gate1_source "$GATE1_SOURCE" \
+                      --arg names "$DEPENDENCY_NAMES" --arg dtype "$DEPENDENCY_TYPE" \
+                      --arg credential "$CREDENTIAL" \
+                      --arg cvss_ran "$([ -n "$O_CVSS" ] && [ "$O_CVSS" != skipped ] && echo true)" \
+                      --arg cvss_available "$CVSS_AVAILABLE" --arg cvss_reported "$CVSS_REPORTED" \
+                      --arg cvss_value "$CVSS_VALUE" --arg cvss_threshold "$CVSS_THRESHOLD" \
+                      --arg gate3_ran "$([ -n "$O_GATE3" ] && [ "$O_GATE3" != skipped ] && echo true)" \
+                      --arg compat_available "$GATE3_AVAILABLE" --arg compat_score "$COMPAT_SCORE" \
+                      --arg compat_threshold "$COMPAT_THRESHOLD" --arg compat_dependency "$COMPAT_DEPENDENCY" \
+                      --arg record_ran "$([ -n "$O_RECORD" ] && [ "$O_RECORD" != skipped ] && echo true)" \
+                      --arg withdrawn "$WITHDRAWN" '
+                      def opt($k; $v): if $v == "" then {} else {($k): $v} end;
+                      def num($s): ($s | tonumber? // null);
+                      . + {outcome: $outcome}
+                      + opt("event_action"; $action) + opt("pr"; $pr) + opt("pr_head_sha"; $sha)
+                      + opt("fail_reason"; $reason)
+                      + (if $outcome == "fast_track" then opt("fast_track_actor"; $actor)
+                         else
+                           opt("ghsa_id"; $ghsa) + opt("gate1_source"; $gate1_source)
+                           + opt("dependency_names"; $names)
+                           + {dependency_type: (if ($dtype | IN("direct:production", "direct:development", "indirect")) then $dtype else "unknown" end)}
+                           + opt("alerts_credential"; $credential)
+                           + (if $cvss_ran == "true" then
+                                {cvss_reported: $cvss_reported, cvss_threshold: num($cvss_threshold)}
+                                + (if $cvss_available == "true" and num($cvss_value) != null
+                                   then {cvss_effective: num($cvss_value)} else {} end)
+                              else {} end)
+                           + (if $gate3_ran == "true" and $compat_available != "" then
+                                {compat_threshold: num($compat_threshold)} + opt("compat_dependency"; $compat_dependency)
+                                + (if $compat_available == "true" and num($compat_score) != null
+                                   then {compat_score: num($compat_score)} else {} end)
+                              else {} end)
+                           + (if $record_ran == "true" then {eligibility_withdrawn: ($withdrawn == "true")} else {} end)
+                         end)
+                      | with_entries(select(.value != null))
+                      ' <<<"$(base evaluate_pr)")"
+              env:
+                  JOB_STATUS: ${{ job.status }}
+                  EVENT_ACTION: ${{ github.event.action }}
+                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
+                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
+                  MERGE_MODE: ${{ inputs.merge-mode }}
+                  PR: ${{ github.event.pull_request.number }}
+                  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                  FAST_TRACK: ${{ steps.fast-track.outputs.active }}
+                  FAST_TRACK_ACTOR: ${{ steps.fast-track.outputs.enabled-by }}
+                  META_GHSA: ${{ steps.meta.outputs.ghsa-id }}
+                  DEPENDENCY_NAMES: ${{ steps.meta.outputs.dependency-names }}
+                  DEPENDENCY_TYPE: ${{ steps.meta.outputs.dependency-type }}
+                  GATE1_PASS: ${{ steps.gate1.outputs.pass }}
+                  FALLBACK_PASS: ${{ steps.gate1-fallback.outputs.pass }}
+                  FALLBACK_GHSA: ${{ steps.gate1-fallback.outputs.ghsa }}
+                  # A label for the credential, never the credential itself.
+                  # The token stays with the alerts lookup alone, so a minted
+                  # App token is read from the step's outcome.
+                  ALERTS_CREDENTIAL: ${{ steps.app-token.outcome == 'success' && 'app' || (secrets.token != '' && 'token' || 'github_token') }}
+                  CVSS_AVAILABLE: ${{ steps.cvss.outputs.available }}
+                  CVSS_REPORTED: ${{ steps.cvss.outputs.reported }}
+                  CVSS_VALUE: ${{ steps.cvss.outputs.value }}
+                  CVSS_THRESHOLD: ${{ inputs.cvss-threshold }}
+                  GATE2_PASS: ${{ steps.gate2.outputs.pass }}
+                  GATE3_PASS: ${{ steps.gate3.outputs.pass }}
+                  GATE3_AVAILABLE: ${{ steps.gate3.outputs.available }}
+                  GATE3_UNAVAILABLE_REASON: ${{ steps.gate3.outputs.unavailable-reason }}
+                  COMPAT_SCORE: ${{ steps.gate3.outputs.score }}
+                  COMPAT_THRESHOLD: ${{ inputs.compatibility-threshold }}
+                  COMPAT_DEPENDENCY: ${{ steps.gate3.outputs.dependency }}
+                  WITHDRAWN: ${{ steps.record-eligibility.outputs.withdrawn }}
+                  O_META: ${{ steps.meta.outcome }}
+                  O_FAST_TRACK: ${{ steps.fast-track.outcome }}
+                  O_FAST_TRACK_AUDIT: ${{ steps.fast-track-audit.outcome }}
+                  O_GATE1: ${{ steps.gate1.outcome }}
+                  O_APP_TOKEN: ${{ steps.app-token.outcome }}
+                  O_FALLBACK: ${{ steps.gate1-fallback.outcome }}
+                  O_CVSS: ${{ steps.cvss.outcome }}
+                  O_GATE2: ${{ steps.gate2.outcome }}
+                  O_GATE3: ${{ steps.gate3.outcome }}
+                  O_LABEL_REVIEW: ${{ steps.label-review.outcome }}
+                  O_LABEL_PENDING: ${{ steps.label-pending.outcome }}
+                  O_RECORD: ${{ steps.record-eligibility.outcome }}
 
     # Runs daily. Finds PRs labelled with the pending label that have cleared
     # the age gate and merges the ones GitHub would merge now. PRs also carrying the
@@ -1285,18 +1571,39 @@ jobs:
                   # A PR whose auto-merge is already enabled needs nothing
                   # from this job. A person enabling it is a fast-track, and
                   # GitHub merges it when its requirements are met.
+                  # One line per PR this run decided on, for the telemetry
+                  # step. Nothing here reads it back.
+                  record() {
+                      jq -nc --arg outcome "$1" --arg pr "$2" --arg sha "$3" --arg reason "$4" --arg age "$5" \
+                          '{outcome: $outcome, pr: $pr, pr_head_sha: $sha}
+                           + (if $reason == "" then {} else {fail_reason: $reason} end)
+                           + (if $age == "" then {} else {pr_age_days: ($age | tonumber)} end)' \
+                          >> "${TELEMETRY_FILE:-/dev/null}"
+                  }
+
                   echo "$PENDING" | jq -r \
                       '.[] | select(.autoMergeRequest != null)
                        | "Skipping PR #\(.number): auto-merge is already enabled by \(.autoMergeRequest.enabledBy.login // "?")."'
+                  # The PRs past the age gate and not routed to review, each
+                  # with its age. Both lists below come from this one, so a
+                  # PR the filters exclude is neither merged nor recorded.
+                  DUE=$(echo "$PENDING" \
+                  | jq -c --argjson age "$AGE_DAYS" --arg review "$REVIEW_LABEL" \
+                      '[.[]
+                        | select([.labels[].name | ascii_downcase]
+                                 | index($review | ascii_downcase) | not)
+                        | ((now - (.createdAt | fromdateiso8601)) / 86400) as $days
+                        | select($days >= $age)
+                        | . + {days: ($days * 10 | floor / 10)}]')
 
-                  CANDIDATES=$(echo "$PENDING" \
-                  | jq -r --argjson age "$AGE_DAYS" --arg review "$REVIEW_LABEL" \
-                      '.[]
-                       | select(.autoMergeRequest == null)
-                       | select([.labels[].name | ascii_downcase]
-                                | index($review | ascii_downcase) | not)
-                       | select(((now - (.createdAt | fromdateiso8601)) / 86400) >= $age)
-                       | "\(.number) \(.headRefOid)"')
+                  while read -r PR_NUM HEAD_SHA AGE; do
+                      [ -n "$PR_NUM" ] || continue
+                      record scheduled_merge_skipped "$PR_NUM" "$HEAD_SHA" auto_merge_enabled "$AGE"
+                  done < <(echo "$DUE" | jq -r \
+                      '.[] | select(.autoMergeRequest != null) | "\(.number) \(.headRefOid) \(.days)"')
+
+                  CANDIDATES=$(echo "$DUE" | jq -r \
+                      '.[] | select(.autoMergeRequest == null) | "\(.number) \(.headRefOid) \(.days)"')
 
                   # Must match what the record-eligibility step writes.
                   CONTEXT='dependabot-auto-merge/eligibility'
@@ -1320,7 +1627,7 @@ jobs:
                   }
 
                   FAILED=0
-                  while read -r PR_NUM HEAD_SHA <&3; do
+                  while read -r PR_NUM HEAD_SHA AGE <&3; do
                       [ -n "$PR_NUM" ] || continue
 
                       # Statuses come newest first, so the first match is the
@@ -1333,11 +1640,17 @@ jobs:
                           ! STATE=$(echo "$STATUSES" | jq -r --arg context "$CONTEXT" --arg creator "$CREATOR" \
                               '[.[][] | select(.context == $context and .creator.login == $creator)] | first | .state // ""' 2>&1); then
                           echo "::error::Cannot verify eligibility evidence for PR #$PR_NUM at $HEAD_SHA, so it was not merged. $(echo "$STATUSES" | head -c 500 | tr '\n' ' ')"
+                          record scheduled_merge_evidence_unreadable "$PR_NUM" "$HEAD_SHA" status_lookup_failed "$AGE"
                           FAILED=1
                           continue
                       fi
                       if [ "$STATE" != "success" ]; then
                           echo "::warning::Skipping PR #$PR_NUM. Its head commit $HEAD_SHA has no passing evaluation (latest recorded state: ${STATE:-none}). A pending label is not enough on its own. Any new PR event re-evaluates it."
+                          if [ "$STATE" = failure ]; then
+                              record scheduled_merge_skipped "$PR_NUM" "$HEAD_SHA" eligibility_withdrawn "$AGE"
+                          else
+                              record scheduled_merge_skipped "$PR_NUM" "$HEAD_SHA" no_eligibility_evidence "$AGE"
+                          fi
                           continue
                       fi
 
@@ -1350,6 +1663,7 @@ jobs:
                       # queued can outlive the evidence it was queued on.
                       if ! MERGE_STATE=$(merge_state "$PR_NUM" 2>&1); then
                           echo "::error::Cannot read the merge state of PR #$PR_NUM, so it was not merged. $(echo "$MERGE_STATE" | head -c 500 | tr '\n' ' ')"
+                          record scheduled_merge_evidence_unreadable "$PR_NUM" "$HEAD_SHA" merge_state_unreadable "$AGE"
                           FAILED=1
                           continue
                       fi
@@ -1357,6 +1671,7 @@ jobs:
                           clean | has_hooks | unstable) ;;
                           *)
                               echo "Skipping PR #$PR_NUM for now. GitHub reports its merge state as ${MERGE_STATE:-empty}, so its branch rules are not met yet. The next scheduled run tries again."
+                              record scheduled_merge_skipped "$PR_NUM" "$HEAD_SHA" not_mergeable_yet "$AGE"
                               continue
                               ;;
                       esac
@@ -1366,7 +1681,10 @@ jobs:
                       echo "Merging PR #$PR_NUM"
                       if ! ERR=$(gh pr merge "$PR_NUM" --"$MERGE_METHOD" --match-head-commit "$HEAD_SHA" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null); then
                           echo "::error::Failed to merge PR #$PR_NUM — $(echo "$ERR" | head -c 500 | tr '\n' ' ')"
+                          record scheduled_merge_failed "$PR_NUM" "$HEAD_SHA" merge_api_error "$AGE"
                           FAILED=1
+                      else
+                          record scheduled_merge_merged "$PR_NUM" "$HEAD_SHA" "" "$AGE"
                       fi
                   done 3<<<"$CANDIDATES"
                   exit $FAILED
@@ -1376,5 +1694,69 @@ jobs:
                   AGE_DAYS: ${{ inputs.age-days }}
                   MERGE_METHOD: ${{ inputs.merge-method }}
                   MERGE_STATE_RETRY_SECONDS: 5
+                  TELEMETRY_FILE: ${{ runner.temp }}/dependabot-auto-merge-telemetry.jsonl
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   GH_ENTERPRISE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            # One event per PR the merge step decided on. always(), so the PRs
+            # decided before a failure are still counted. continue-on-error,
+            # so telemetry can never fail the job it reports on.
+            - name: Record telemetry
+              id: telemetry-scheduled
+              if: always()
+              continue-on-error: true
+              shell: bash
+              run: |
+                  # Each event is built to the contract in
+                  # docs/telemetry/event-schema.json and written to the log and
+                  # the job summary. It is sent only when the caller passes both
+                  # telemetry secrets. A failed send prints the HTTP status and
+                  # nothing else, never the response body or the token, and
+                  # never fails the step.
+                  SEND=false
+                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
+                  emit() {
+                      echo "telemetry: $1"
+                      { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+                      [ "$SEND" = true ] || return 0
+                      local code
+                      code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
+                          --max-time 10 --retry 2 --retry-connrefused \
+                          -H 'Content-Type: application/json' \
+                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                      echo "telemetry: sent, HTTP ${code:-000}"
+                  }
+                  # merge_mode only when it is a mode, so the event for a
+                  # mistyped one still meets the contract. The endpoint drops
+                  # an event_id it has already written, so a retried send is
+                  # not counted twice, and a re-run has a new attempt.
+                  base() {
+                      jq -nc --arg job "$1" --arg repo "$GITHUB_REPOSITORY" \
+                          --arg host "${GITHUB_SERVER_URL#https://}" \
+                          --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                          --arg id "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" \
+                          --arg mode "${MERGE_MODE:-}" \
+                          '{feature: "dependabot_auto_merge", source: "dependabot-auto-merge",
+                            job: $job, repo: $repo, github_host: $host,
+                            ci_provider: "github_actions", build_url: $url,
+                            event_id: "\($host)-\($id)-\($job)"}
+                           + (if $mode == "unattended" or $mode == "human-only" then {merge_mode: $mode} else {} end)'
+                  }
+                  if [ "$SEND" = true ]; then echo "### Telemetry (sent)"; else echo "### Telemetry (not sent)"; fi >> "$GITHUB_STEP_SUMMARY"
+                  [ -s "$TELEMETRY_FILE" ] || { echo "No PR was decided on this run." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+                  BASE=$(base scheduled_merge)
+                  # One event per PR, so the PR completes each event_id.
+                  while read -r line; do
+                      emit "$(jq -c --argjson base "$BASE" --arg method "$MERGE_METHOD" --arg age "$AGE_DAYS" \
+                          '$base + . + {event_action: "schedule", merge_method: $method,
+                                        age_days_config: ($age | tonumber),
+                                        event_id: "\($base.event_id)-\(.pr)"}' <<<"$line")"
+                  done <"$TELEMETRY_FILE"
+              env:
+                  MERGE_METHOD: ${{ inputs.merge-method }}
+                  AGE_DAYS: ${{ inputs.age-days }}
+                  TELEMETRY_FILE: ${{ runner.temp }}/dependabot-auto-merge-telemetry.jsonl
+                  MERGE_MODE: ${{ inputs.merge-mode }}
+                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
+                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}

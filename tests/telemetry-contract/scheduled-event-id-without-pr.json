@@ -1,0 +1,15 @@
+{
+  "scheduled_event_id_without_pr": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "scheduled_merge_failed",
+    "job": "scheduled_merge",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/8",
+    "event_id": "github.com-8-1-scheduled_merge",
+    "pr": "501",
+    "fail_reason": "merge_api_error"
+  }
+}

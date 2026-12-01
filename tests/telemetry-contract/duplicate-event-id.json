@@ -1,0 +1,28 @@
+{
+  "first_pr_in_run": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "scheduled_merge_failed",
+    "job": "scheduled_merge",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/9",
+    "event_id": "github.com-9-1-scheduled_merge-502",
+    "pr": "502",
+    "fail_reason": "merge_api_error"
+  },
+  "same_pr_sent_twice": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "scheduled_merge_failed",
+    "job": "scheduled_merge",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/9",
+    "event_id": "github.com-9-1-scheduled_merge-502",
+    "pr": "502",
+    "fail_reason": "merge_api_error"
+  }
+}
