@@ -1918,6 +1918,15 @@ assemble() {
                         and (egress_allows($n.caller.text; "dependabot-badges.githubapp.com") | not))
                   | {id: "compat_score_unreachable", severity: "medium",
                      detail: "the caller does not list dependabot-badges.githubapp.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so every compatibility score reads as 0 and Gate 3 sends each direct-dependency PR to review"}),
+                # Telemetry leaves the runner only through
+                # public-api.wordpress.com, so on github.a8c.com a caller that
+                # passes the token but not the host sends nothing. A risk, since
+                # telemetry never changes a verdict.
+                (select($host == "github.a8c.com" and $caller.present == true
+                        and ($n.caller.text // "" | test("(^|\\n)[ \\t]*telemetry-token\\s*:"))
+                        and (egress_allows($n.caller.text; "public-api.wordpress.com") | not))
+                  | {id: "telemetry_unreachable", severity: "low",
+                     detail: "the caller passes telemetry-token but does not list public-api.wordpress.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
                 # review-team and review-users are the only inputs that
                 # mention a person when a PR needs one. Without either, the
                 # review comment, and the ready comment in human-only mode,
