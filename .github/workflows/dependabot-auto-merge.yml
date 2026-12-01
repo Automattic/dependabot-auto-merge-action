@@ -1547,22 +1547,26 @@ jobs:
                   echo "$PENDING" | jq -r \
                       '.[] | select(.autoMergeRequest != null)
                        | "Skipping PR #\(.number): auto-merge is already enabled by \(.autoMergeRequest.enabledBy.login // "?")."'
+                  # The PRs past the age gate and not routed to review, each
+                  # with its age. Both lists below come from this one, so a
+                  # PR the filters exclude is neither merged nor recorded.
+                  DUE=$(echo "$PENDING" \
+                  | jq -c --argjson age "$AGE_DAYS" --arg review "$REVIEW_LABEL" \
+                      '[.[]
+                        | select([.labels[].name | ascii_downcase]
+                                 | index($review | ascii_downcase) | not)
+                        | ((now - (.createdAt | fromdateiso8601)) / 86400) as $days
+                        | select($days >= $age)
+                        | . + {days: ($days * 10 | floor / 10)}]')
+
                   while read -r PR_NUM HEAD_SHA AGE; do
                       [ -n "$PR_NUM" ] || continue
                       record scheduled_merge_skipped "$PR_NUM" "$HEAD_SHA" auto_merge_enabled "$AGE"
-                  done < <(echo "$PENDING" | jq -r \
-                      '.[] | select(.autoMergeRequest != null)
-                       | "\(.number) \(.headRefOid) \((now - (.createdAt | fromdateiso8601)) / 86400 * 10 | floor / 10)"')
+                  done < <(echo "$DUE" | jq -r \
+                      '.[] | select(.autoMergeRequest != null) | "\(.number) \(.headRefOid) \(.days)"')
 
-                  CANDIDATES=$(echo "$PENDING" \
-                  | jq -r --argjson age "$AGE_DAYS" --arg review "$REVIEW_LABEL" \
-                      '.[]
-                       | select(.autoMergeRequest == null)
-                       | select([.labels[].name | ascii_downcase]
-                                | index($review | ascii_downcase) | not)
-                       | ((now - (.createdAt | fromdateiso8601)) / 86400) as $days
-                       | select($days >= $age)
-                       | "\(.number) \(.headRefOid) \($days * 10 | floor / 10)"')
+                  CANDIDATES=$(echo "$DUE" | jq -r \
+                      '.[] | select(.autoMergeRequest == null) | "\(.number) \(.headRefOid) \(.days)"')
 
                   # Must match what the record-eligibility step writes.
                   CONTEXT='dependabot-auto-merge/eligibility'

@@ -281,6 +281,24 @@ recorded() {
     [ ! -s "$TELEMETRY_FILE" ]
 }
 
+@test "an auto-merge PR the age gate or review label excludes is not recorded" {
+    # Recorded only when it would otherwise be a candidate, so a young PR
+    # with auto-merge on does not add a skip on every daily run.
+    jq -n --arg head "$HEAD" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '[{number: 302, createdAt: $now, headRefOid: $head,
+           labels: [{name: "auto-merge-pending"}],
+           autoMergeRequest: {enabledBy: {login: "ada"}}},
+          {number: 303, createdAt: "2020-01-01T00:00:00Z", headRefOid: $head,
+           labels: [{name: "auto-merge-pending"}, {name: "SIRT-Review-Required"}],
+           autoMergeRequest: {enabledBy: {login: "ada"}}}]' >"$GH_STUB_DIR/pr_list"
+    run merge_step
+    [ "$status" -eq 0 ]
+    [ ! -s "$TELEMETRY_FILE" ]
+    # The log still names both, as before.
+    grep -qF 'Skipping PR #302' <<<"$output"
+    grep -qF 'Skipping PR #303' <<<"$output"
+}
+
 @test "unreadable evidence is recorded as such" {
     pending_pr_fixture "$HEAD"
     echo "gh: HTTP 500" >"$GH_STUB_DIR/GET_repos_acme_widgets_commits_${HEAD}_statuses_per_page_100.err"
