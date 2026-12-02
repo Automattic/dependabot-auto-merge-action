@@ -250,3 +250,36 @@ it('stops an implausible number of mappings unless forced', function () {
 
     unlink($pathsFile);
 });
+
+// --- missing blobs (QAO-942) ------------------------------------------------
+
+it('fails on a workspace file the path list names but the blobs lack', function (string $tree, string $missing) {
+    // The path list says the file exists. Reading it as absent would treat a
+    // workspace as undeclared and change the mappings, with nothing said.
+    $pathsFile = sys_get_temp_dir().'/missing-blob-'.bin2hex(random_bytes(6)).'.paths';
+    file_put_contents($pathsFile, $tree);
+
+    [$code, $out] = runTool(['acme/widgets', '--paths-from-file', $pathsFile, '--detect-only']);
+
+    expect($code)->toBe(1);
+    expect($out)->toContain(sprintf('✗  %s is in %s', $missing, $pathsFile))
+        ->not->toContain('Detected mappings:');
+
+    unlink($pathsFile);
+})->with([
+    'a root package.json' => ["package.json\npackage-lock.json\n", 'package.json'],
+    'a nested package.json' => ["apps/web/package.json\napps/web/yarn.lock\n", 'apps/web/package.json'],
+    'a pnpm-workspace.yaml' => ["package.json\npnpm-lock.yaml\npnpm-workspace.yaml\n", 'pnpm-workspace.yaml'],
+]);
+
+it('reads no blob for a manifest without a lockfile, so none is needed', function () {
+    // Only a directory with both a package.json and a lockfile can declare a
+    // workspace, so only those blobs are read.
+    $pathsFile = sys_get_temp_dir().'/lockless-'.bin2hex(random_bytes(6)).'.paths';
+    file_put_contents($pathsFile, "tools/package.json\ncomposer.json\ncomposer.lock\n");
+
+    [$code] = runTool(['acme/widgets', '--paths-from-file', $pathsFile, '--detect-only']);
+    expect($code)->toBe(0);
+
+    unlink($pathsFile);
+});

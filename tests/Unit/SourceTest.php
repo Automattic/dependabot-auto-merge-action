@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Automattic\DependabotDirectories\Exception\FatalException;
+use Automattic\DependabotDirectories\Exception\MissingBlobException;
 use Automattic\DependabotDirectories\Exception\TruncatedTreeException;
 use Automattic\DependabotDirectories\Source\ExecResult;
 use Automattic\DependabotDirectories\Source\FixtureConfig;
@@ -50,6 +51,26 @@ it('reads a blob from the sibling blobs directory, and nothing from a missing on
 
     expect($tree->readBlob('pkg/package.json'))->toBe('{}');
     expect($tree->readBlob('missing.json'))->toBeNull();
+});
+
+it('refuses to read a listed file whose blob is missing', function () {
+    // The path list says the file exists, so a missing blob is a gap in the
+    // fixture, not an absent file. Treating it as absent changed which
+    // workspaces were declared, silently (QAO-942).
+    $dir = tempDir();
+    $pathsFile = $dir.'/tree.paths';
+    file_put_contents($pathsFile, "package.json\npkg/package.json\n");
+    mkdir($dir.'/tree.blobs', 0o700, true);
+
+    $tree = new FixtureTree($pathsFile);
+
+    expect(fn () => $tree->readBlob('pkg/package.json'))->toThrow(
+        MissingBlobException::class,
+        sprintf('pkg/package.json is in %s, but %s/pkg/package.json does not exist', $pathsFile, $dir.'/tree.blobs'),
+    );
+    // The same holds with no blobs directory at all.
+    rmdir($dir.'/tree.blobs');
+    expect(fn () => $tree->readBlob('package.json'))->toThrow(MissingBlobException::class);
 });
 
 it('treats a missing config file as an absence, not an error', function () {

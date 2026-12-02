@@ -20,6 +20,7 @@ use Automattic\DependabotDirectories\Detection\Grouper;
 use Automattic\DependabotDirectories\Detection\NpmDetector;
 use Automattic\DependabotDirectories\Detection\Paths;
 use Automattic\DependabotDirectories\Exception\FatalException;
+use Automattic\DependabotDirectories\Exception\MissingBlobException;
 use Automattic\DependabotDirectories\Exception\TruncatedTreeException;
 use Automattic\DependabotDirectories\Report\JsonReport;
 use Automattic\DependabotDirectories\Report\Reporter;
@@ -158,7 +159,13 @@ final class Pipeline
             ));
         }
 
-        $pairs = NpmDetector::detect($split->kept, $tree, $reporter);
+        try {
+            $pairs = NpmDetector::detect($split->kept, $tree, $reporter);
+        } catch (MissingBlobException $e) {
+            $reporter->fail($e->getMessage());
+
+            return 1;
+        }
         $pairs = array_merge($pairs, ComposerDetector::detect($split->kept, $reporter));
         $pairs = array_merge($pairs, ActionsDetector::detect($split->kept));
         DeferredDetector::report($split->kept, $reporter);

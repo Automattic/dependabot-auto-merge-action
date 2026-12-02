@@ -158,6 +158,23 @@ it('still prints a report on a refusal, with the failure and exit code 1', funct
     expect($err)->toContain('✗  ');
 });
 
+it('reports a missing workspace blob as a failure', function () {
+    $pathsFile = sys_get_temp_dir().'/missing-blob-'.bin2hex(random_bytes(6)).'.paths';
+    file_put_contents($pathsFile, "package.json\npackage-lock.json\n");
+
+    [$code, $out] = runSplit(['acme/widgets', '--format=json', '--dry-run', '--paths-from-file', $pathsFile]);
+    unlink($pathsFile);
+
+    $report = json_decode($out, true, flags: \JSON_THROW_ON_ERROR);
+    expect($code)->toBe(1);
+    expect($report['exit_code'])->toBe(1);
+    expect($report['failures'])->toHaveCount(1);
+    expect($report['failures'][0])->toStartWith('package.json is in ');
+    // Detection stopped, so nothing was decided.
+    expect($report['detected'])->toBe([]);
+    expect($report['missing'])->toBeNull();
+});
+
 it('writes nothing but the JSON document to stdout', function () {
     [, $out] = runSplit([
         'acme/widgets', '--format=json', '--dry-run',
