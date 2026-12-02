@@ -341,7 +341,6 @@ rec() {
     # A github.com repo audited against GitHub Enterprise: GraphQL nulls its
     # alias with a NOT_FOUND error. It must say so, not just read unknown.
     viewer_fixture
-    secrets_fixture "" acme/gone
     secrets_fixture "" acme/locked
     secrets_fixture QUALITYOPS_DEPENDABOT_ALERTS_TOKEN acme/two
     base_node | jq '{data: {rateLimit: {cost: 1, remaining: 4999},
