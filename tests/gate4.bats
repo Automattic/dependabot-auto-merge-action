@@ -174,16 +174,25 @@ posted_body() {
     [ "$(out reason)" = "the PR is a major version update, which can carry breaking changes" ]
 }
 
-@test "unreadable updated-dependencies-json falls back to update-type, with a warning" {
-    run gate4 "$MAJOR" "not json"
-    [ "$status" -eq 0 ]
-    grep -qF '::warning::Gate 4' <<<"$output"
-    [ "$(out pass)" = "false" ]
+@test "updated-dependencies-json that cannot be read fails closed, with a warning" {
+    # Gate 3 fails closed on the same metadata, and a major bump cannot be
+    # ruled out from update-type alone.
+    local json
+    for json in 'not json' '' '{"dependencyName": "lodash"}' '"lodash"'; do
+        : >"$GITHUB_OUTPUT"
+        run gate4 "$PATCH" "$json"
+        [ "$status" -eq 0 ]
+        grep -qF '::warning::Gate 4' <<<"$output"
+        [ "$(out pass)" = "false" ]
+        [ "$(out unavailable-reason)" = "metadata_unreadable" ]
+        [[ "$(out reason)" == *"cannot be ruled out"* ]]
+    done
+}
 
-    : >"$GITHUB_OUTPUT"
-    run gate4 "$PATCH" "not json"
-    [ "$status" -eq 0 ]
+@test "an empty list of updated dependencies passes on a minor update-type" {
+    gate4 "$MINOR" "[]"
     [ "$(out pass)" = "true" ]
+    [ -z "$(out unavailable-reason)" ]
 }
 
 @test "a newline in a dependency name cannot start a new output line" {

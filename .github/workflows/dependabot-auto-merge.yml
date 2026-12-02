@@ -1037,14 +1037,22 @@ jobs:
               shell: bash
               run: |
                   MAJOR='version-update:semver-major'
+                  # Metadata that cannot be read fails closed, as it does in
+                  # Gate 3, since a major bump cannot be ruled out.
                   if ! MAJORS=$(jq -r --arg major "$MAJOR" '
-                      [.[]? | objects | select(.updateType == $major)
-                       | "\(.dependencyName // "?") \(.prevVersion // "?") → \(.newVersion // "?")"]
-                      | unique | join(", ")' <<<"$UPDATED_DEPENDENCIES" 2>&1); then
-                      echo "::warning::Gate 4: could not read updated-dependencies-json, so only update-type is checked. $(echo "$MAJORS" | head -c 300 | tr '\n' ' ')"
-                      MAJORS=""
+                      if type != "array" then error("updated-dependencies-json is not an array") else . end
+                      | [.[] | objects | select(.updateType == $major)
+                         | "\(.dependencyName // "?") \(.prevVersion // "?") → \(.newVersion // "?")"]
+                      | unique | "majors=" + join(", ")' <<<"$UPDATED_DEPENDENCIES" 2>&1) || [ -z "$MAJORS" ]; then
+                      echo "::warning::Gate 4: could not read updated-dependencies-json, failing closed. $(echo "$MAJORS" | head -c 300 | tr '\n' ' ')"
+                      {
+                          echo "pass=false"
+                          echo "unavailable-reason=metadata_unreadable"
+                          echo "reason=the updated dependencies could not be read, so a major version update cannot be ruled out"
+                      } >> "$GITHUB_OUTPUT"
+                      exit 0
                   fi
-                  MAJORS=$(printf '%s' "$MAJORS" | tr -d '\r\n')
+                  MAJORS=$(printf '%s' "${MAJORS#majors=}" | tr -d '\r\n')
 
                   if [ -z "$MAJORS" ] && [ "$UPDATE_TYPE" != "$MAJOR" ]; then
                       echo "pass=true" >> "$GITHUB_OUTPUT"
@@ -1467,6 +1475,7 @@ jobs:
                       OUTCOME=below_cvss_threshold
                   elif [ "$MAJOR_PASS" != true ]; then
                       OUTCOME=major_version_update
+                      REASON=$MAJOR_UNAVAILABLE_REASON
                   elif [ "$GATE3_PASS" != true ] && [ "$GATE3_AVAILABLE" = false ]; then
                       OUTCOME=compat_unavailable
                       REASON=$GATE3_UNAVAILABLE_REASON
@@ -1560,6 +1569,7 @@ jobs:
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
                   GATE3_PASS: ${{ steps.gate3.outputs.pass }}
                   MAJOR_PASS: ${{ steps.update-type.outputs.pass }}
+                  MAJOR_UNAVAILABLE_REASON: ${{ steps.update-type.outputs.unavailable-reason }}
                   GATE3_AVAILABLE: ${{ steps.gate3.outputs.available }}
                   GATE3_UNAVAILABLE_REASON: ${{ steps.gate3.outputs.unavailable-reason }}
                   COMPAT_SCORE: ${{ steps.gate3.outputs.score }}

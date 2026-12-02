@@ -131,7 +131,7 @@ preflight() {
 # Step outputs for a PR that cleared every gate on the alerts API path. Each
 # test overrides what its scenario changes.
 evaluation() {
-    export JOB_STATUS=success EVENT_ACTION=opened PR=487
+    export JOB_STATUS=success EVENT_ACTION=opened PR=487 MAJOR_UNAVAILABLE_REASON=""
     export HEAD_SHA=5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081
     export FAST_TRACK=false FAST_TRACK_ACTOR=""
     export META_GHSA="" DEPENDENCY_NAMES=webpack DEPENDENCY_TYPE=direct:production
@@ -272,6 +272,15 @@ evaluate() {
     [ "$(field outcome)" = "major_version_update" ]
     [ "$(field cvss_effective)" = "9.8" ]
     [ "$(field fail_reason)" = "<absent>" ]
+    valid
+}
+
+@test "unreadable metadata in Gate 4 is major_version_update with its reason" {
+    evaluation
+    export MAJOR_PASS=false MAJOR_UNAVAILABLE_REASON=metadata_unreadable
+    evaluate
+    [ "$(field outcome)" = "major_version_update" ]
+    [ "$(field fail_reason)" = "metadata_unreadable" ]
     valid
 }
 
