@@ -345,3 +345,41 @@ job_block() {
     grep -qxF 'MAJOR_PASS: ${{ steps.update-type.outputs.pass }}' <<<"$(extract_key telemetry-evaluate env)"
     grep -qxF 'O_MAJOR: ${{ steps.update-type.outcome }}' <<<"$(extract_key telemetry-evaluate env)"
 }
+
+# --- failing security PR notice (QAO-934) -----------------------------------
+
+# Only human-only mode needs it, since there a security fix that fails CI
+# waits on a person who may never look. Unattended mode, preflight and the
+# scheduled merge are unchanged.
+@test "the failing-PR notice runs on a human-only schedule only" {
+    grep -A4 '^    notify-failing:$' "$WORKFLOW" \
+        | grep -qxF "        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'"
+    ! grep -qE '^ +needs:' <<<"$(job_block notify-failing)"
+}
+
+# The checks are read without a checks permission, so no caller needs a new
+# grant. A job-level block could only ask for one the caller may not give.
+@test "the failing-PR notice asks for no permission of its own" {
+    ! grep -qE '^        permissions:' <<<"$(job_block notify-failing)"
+    ! grep -qE '^ +checks:' "$WORKFLOW"
+}
+
+@test "only the notice's alerts read receives its App token" {
+    [ "$(grep -c 'steps.notify-app-token.outputs.token' "$WORKFLOW")" -eq 2 ]
+    [ "$(step_block failing-alerts | grep -c 'steps.notify-app-token.outputs.token')" -eq 2 ]
+    run extract_key failing-alerts env
+    grep -qxF 'GH_TOKEN: ${{ steps.notify-app-token.outputs.token || secrets.token || github.token }}' <<<"$output"
+}
+
+@test "the notice's App token reads Dependabot alerts in this repository only" {
+    run extract_key notify-app-token with
+    grep -qxF 'permission-vulnerability-alerts: read' <<<"$output"
+    grep -qxF 'repositories: ${{ steps.repo-name.outputs.name }}' <<<"$output"
+    [ "$(grep -c '^permission-' <<<"$output")" -eq 1 ]
+}
+
+@test "the notice reads alerts and comments only when a PR fails" {
+    for id in repo-name notify-app-token failing-alerts notify-failing; do
+        extract_if "$id" | grep -qF "steps.failing-prs.outputs.any == 'true'"
+    done
+}

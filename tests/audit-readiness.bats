@@ -831,6 +831,32 @@ with_input() {
     [[ "$(rec .checks.caller_workflow.detail)" == *"no schedule trigger, so nothing merges"* ]]
 }
 
+# In human-only mode the daily run posts the failing-PR notice (QAO-934), so
+# a caller without the schedule trigger never gets it.
+@test "a human-only caller with no schedule trigger reports that no failing-PR notice is sent" {
+    repo_set "$NO_SCHEDULE | $(with_input merge-mode "'human-only'")"
+    run_audit
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [ "$(rec '.risks[] | select(.id == "failing_pr_notice_off") | .severity')" = "medium" ]
+    detail=$(rec '.risks[] | select(.id == "failing_pr_notice_off") | .detail')
+    [[ $detail == *"is never announced; add the README schedule trigger" ]]
+}
+
+@test "a caller made human-only by dropping its schedule is told to add the mode with the trigger" {
+    repo_set "$NO_SCHEDULE"
+    run_audit
+    [[ "$(rec '.risks[] | select(.id == "failing_pr_notice_off") | .detail')" == *"schedule trigger with merge-mode: human-only" ]]
+}
+
+@test "a human-only caller with a schedule trigger, or an unattended one, reports no notice risk" {
+    repo_set "$(with_input merge-mode "'human-only'")"
+    run_audit
+    [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
+    repo_set
+    run_audit
+    [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
+}
+
 @test "an unrecognised merge-mode fails, because preflight fails every run" {
     repo_set "$(with_input merge-mode human_only)"
     run_audit
@@ -1060,6 +1086,7 @@ with_input() {
     GH_HOST=github.a8c.com run_audit
     [ "$(rec '.risks | map(.id) | index("compat_score_unreachable")')" = "null" ]
     [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+    [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
 }
 
 # --- SecEx egress for telemetry -------------------------------------------------
@@ -2172,6 +2199,7 @@ audit_readme_caller_with() {
     [ "$(rec .caller.merge_mode.mode)" = "human-only" ]
     [ "$(rec .caller.review_team)" = "my-org/my-team" ]
     [ "$(rec '.risks | map(.id) | index("review_team_unset")')" = "null" ]
+    [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
 }
 
 @test "the README's teams-and-users example records both" {

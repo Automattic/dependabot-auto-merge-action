@@ -91,7 +91,7 @@ The mode changes what preflight reports.
 
 - In `human-only` mode nothing merges unattended, so "Allow auto-merge" being off or the default branch naming no required check is a warning, not a failure. The event is `preflight_warn` with `fail_reason` `auto_merge_disabled` or `no_required_checks`, the same reasons `preflight_fail` uses in `unattended` mode. The `preflight_warn_human_only` example shows one.
 - A mode other than the two fails preflight on every run, as `preflight_fail` with `invalid_merge_mode`.
-- A scheduled run in `human-only` mode skips preflight and the scheduled merge at the job level, so it sends no event at all.
+- A scheduled run in `human-only` mode skips preflight and the scheduled merge at the job level, so it sends no event at all. Since v1.10 that run posts the failing-checks notice instead, which also sends no event.
 
 `preflight_warn` reports `preflight_warned` as its message. It was `preflight_unverifiable`, which stopped being true once a warning could mean a known finding in `human-only` mode rather than a setting the token cannot see.
 

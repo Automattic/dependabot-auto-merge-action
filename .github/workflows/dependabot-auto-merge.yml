@@ -1092,8 +1092,9 @@ jobs:
                   # login. Each name is ASCII letters, digits, - and _, starting with
                   # a letter or digit, because the result goes into a comment body.
                   # Any other entry is skipped with a warning. A repeat, in any case,
-                  # is dropped. Keep this function identical in label-review and
-                  # label-pending, as tests/labels.bats compares the two copies.
+                  # is dropped. Keep this function identical in label-review,
+                  # label-pending and notify-failing, as tests/labels.bats compares
+                  # the copies.
                   build_mentions() {
                       local kind value pattern what entry key mentions="" seen=" "
                       local -a entries
@@ -1242,8 +1243,9 @@ jobs:
                   # login. Each name is ASCII letters, digits, - and _, starting with
                   # a letter or digit, because the result goes into a comment body.
                   # Any other entry is skipped with a warning. A repeat, in any case,
-                  # is dropped. Keep this function identical in label-review and
-                  # label-pending, as tests/labels.bats compares the two copies.
+                  # is dropped. Keep this function identical in label-review,
+                  # label-pending and notify-failing, as tests/labels.bats compares
+                  # the copies.
                   build_mentions() {
                       local kind value pattern what entry key mentions="" seen=" "
                       local -a entries
@@ -1829,3 +1831,325 @@ jobs:
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
                   TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
+
+    # Runs daily in human-only mode, where nothing merges on a schedule and a
+    # security fix that fails CI can sit open with nobody told. Finds the open
+    # Dependabot PRs whose head fails a required check, and comments on each
+    # one that would fix a high or critical alert, mentioning review-team and
+    # review-users. Unattended mode never runs it.
+    #
+    # It reads checks with GITHUB_TOKEN, which has no checks permission, so
+    # no caller needs a new one. Commit statuses, which TeamCity and most
+    # external CI write, come back with their names. Check runs, which GitHub
+    # Actions writes, come back unreadable, but the commit's combined state
+    # still counts them, so a failing one is still caught, without a name.
+    notify-failing:
+        name: Notify on failing security PRs
+        runs-on: ${{ fromJSON(inputs.runner != '' && inputs.runner || (github.server_url == 'https://github.com' && '["ubuntu-latest"]' || '["self-hosted","secex","gha-runner-2cpu-4gb"]')) }}
+        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'
+        # A step's `if:` cannot read secrets, so the App check is made here.
+        env:
+            APP_CONFIGURED: ${{ secrets.app-client-id != '' && secrets.app-private-key != '' }}
+        steps:
+            # gh talks to github.com unless told otherwise, so point it at
+            # the host this run is on. GH_ENTERPRISE_TOKEN beside each
+            # GH_TOKEN below carries the token on GitHub Enterprise Server.
+            - name: Point gh at this host
+              run: echo "GH_HOST=${GITHUB_SERVER_URL#https://}" >> "$GITHUB_ENV"
+
+            # Writes one line per open Dependabot PR that fails a required
+            # check to FAILING_FILE, and sets any=true when there is one.
+            - name: Find open Dependabot PRs that fail required checks
+              id: failing-prs
+              # Explicit so the step runs under `-e -o pipefail` and the bats
+              # suite can drive the extracted script with exactly these flags.
+              shell: bash
+              run: |
+                  : >"$FAILING_FILE"
+                  PRS=$(gh pr list --repo "$GITHUB_REPOSITORY" --author "app/dependabot" \
+                      --state open --limit 100 --json number,title,body,headRefName)
+                  if [ "$(jq length <<<"$PRS")" -eq 0 ]; then
+                      echo "No open Dependabot PRs."
+                      echo "any=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+
+                  # The checks the default branch requires, from its rulesets
+                  # and its classic protection, read as preflight reads them.
+                  # Empty means unknown, and then every failing check counts.
+                  REQUIRED='[]'
+                  if REPO_JSON=$(gh api "repos/$GITHUB_REPOSITORY" 2>&1); then
+                      ENC_BRANCH=$(jq -r '.default_branch' <<<"$REPO_JSON" | jq -sRr 'rtrimstr("\n") | @uri')
+                      RULES=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$ENC_BRANCH?per_page=100" 2>/dev/null) || RULES='[]'
+                      BRANCH_JSON=$(gh api "repos/$GITHUB_REPOSITORY/branches/$ENC_BRANCH" 2>/dev/null) || BRANCH_JSON='{}'
+                      REQUIRED=$(jq -cn --argjson rules "$RULES" --argjson branch "$BRANCH_JSON" '
+                          [($rules | arrays | .[] | select(.type == "required_status_checks")
+                            | .parameters.required_status_checks[]?.context),
+                           ($branch | objects | .protection.required_status_checks
+                            | ((.contexts // [])[], (.checks // [])[].context))]
+                          | map(strings) | unique' 2>/dev/null) || REQUIRED='[]'
+                  else
+                      echo "::warning::Cannot read repository metadata, so every failing check counts. $(echo "$REPO_JSON" | head -c 300 | tr '\n' ' ')"
+                  fi
+                  echo "Required checks: $(jq -r 'if length == 0 then "none named, so every failing check counts" else join(", ") end' <<<"$REQUIRED")"
+
+                  # A context counts as failing in these states. The workflow's
+                  # own eligibility status is never CI, so it never counts.
+                  # Without the checks permission a check run comes back as
+                  # null, with an error gh reports by exiting non-zero. The
+                  # rollup state still counts it, so a failed rollup that no
+                  # readable context explains is a failing check run. It is
+                  # counted when nothing names the required checks, or when a
+                  # required check is not among the readable ones.
+                  # shellcheck disable=SC2016
+                  QUERY='query FailingChecks($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) {
+                      pullRequest(number: $number) {
+                        commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes {
+                          __typename
+                          ... on CheckRun { name conclusion }
+                          ... on StatusContext { context state }
+                        } } } } } }
+                      }
+                    }
+                  }'
+                  while read -r PR_NUM <&3; do
+                      [ -n "$PR_NUM" ] || continue
+                      OUT=$(gh api graphql -f query="$QUERY" -f owner="${GITHUB_REPOSITORY%%/*}" \
+                          -f name="${GITHUB_REPOSITORY#*/}" -F number="$PR_NUM" 2>/dev/null) || true
+                      # An empty reply is a failed call, not a passing PR.
+                      RESULT=""
+                      if [ -z "$OUT" ] || ! RESULT=$(jq -c --argjson required "$REQUIRED" --argjson pr "$(jq -c --argjson n "$PR_NUM" '.[] | select(.number == $n)' <<<"$PRS")" '
+                          def failing: IN("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED");
+                          .data.repository.pullRequest.commits.nodes[0].commit
+                          | if type != "object" or (.oid | type) != "string" then error("no head commit") else . end
+                          | .oid as $sha
+                          | (.statusCheckRollup // {state: null, contexts: {nodes: []}}) as $rollup
+                          | [$rollup.contexts.nodes[] | select(. != null)
+                             | {name: (.name // .context), state: (.conclusion // .state // "")}] as $seen
+                          | ([$rollup.contexts.nodes[] | select(. == null)] | length) as $hidden
+                          | ([$seen[] | select(.name != "dependabot-auto-merge/eligibility" and (.state | failing)) | .name] | unique) as $failed
+                          | any($seen[]; .name == "dependabot-auto-merge/eligibility" and (.state | failing)) as $own_failed
+                          | ($required | length > 0) as $known
+                          | ($required - [$seen[].name]) as $unseen
+                          | {number: $pr.number, title: $pr.title, body: ($pr.body // ""), head_ref: $pr.headRefName,
+                             sha: $sha, required_known: $known, unseen: $unseen,
+                             failing: (if $known then [$failed[] | select(IN($required[]))] else $failed end),
+                             hidden_failing: ($hidden > 0 and ($rollup.state | IN("FAILURE", "ERROR"))
+                                              and ($failed | length) == 0 and ($own_failed | not)
+                                              and (($known | not) or ($unseen | length) > 0))}
+                          | select((.failing | length) > 0 or .hidden_failing)' <<<"$OUT" 2>&1); then
+                          echo "::warning::Cannot read the checks on PR #$PR_NUM, so it is left out. $(echo "$RESULT" | head -c 300 | tr '\n' ' ')"
+                          continue
+                      fi
+                      if [ -n "$RESULT" ]; then
+                          echo "$RESULT" >>"$FAILING_FILE"
+                          echo "PR #$PR_NUM fails $(jq -r 'if (.failing | length) > 0 then (.failing | join(", ")) else "a check run this workflow cannot read" end' <<<"$RESULT")."
+                      fi
+                  done 3< <(jq -r '.[].number' <<<"$PRS")
+
+                  if [ ! -s "$FAILING_FILE" ]; then
+                      echo "No open Dependabot PR fails a required check."
+                      echo "any=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  echo "any=true" >> "$GITHUB_OUTPUT"
+                  # Grouped by check, since one check failing on every open PR
+                  # points at the repository rather than at any one update.
+                  {
+                      echo "### Open Dependabot PRs failing required checks"
+                      jq -rs '[.[] | .number as $n
+                               | (if (.failing | length) > 0 then .failing[] else "a check run this workflow cannot read" end)
+                               | {check: ., n: $n}]
+                              | group_by(.check)[]
+                              | "- `\(.[0].check)`: \(map("#\(.n)") | join(", "))"' "$FAILING_FILE"
+                  } >> "$GITHUB_STEP_SUMMARY"
+              env:
+                  FAILING_FILE: ${{ runner.temp }}/dependabot-auto-merge-failing.jsonl
+                  GH_TOKEN: ${{ github.token }}
+                  GH_ENTERPRISE_TOKEN: ${{ github.token }}
+
+            # The job runs on a schedule, whose payload names no repository,
+            # so the App token's repository comes from GITHUB_REPOSITORY.
+            - name: Name this repository
+              id: repo-name
+              if: steps.failing-prs.outputs.any == 'true'
+              run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+            # As in evaluate-pr, and only when a PR fails, so a repository
+            # with none never reads its alerts.
+            - name: Mint the Dependabot alerts token from the GitHub App
+              id: notify-app-token
+              if: env.APP_CONFIGURED == 'true' && steps.failing-prs.outputs.any == 'true'
+              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+              with:
+                  client-id: ${{ secrets.app-client-id }}
+                  private-key: ${{ secrets.app-private-key }}
+                  owner: ${{ github.repository_owner }}
+                  repositories: ${{ steps.repo-name.outputs.name }}
+                  permission-vulnerability-alerts: read
+
+            # Reads the open alerts with the same credential the Gate 1
+            # fallback uses, and only this step receives it. A failed read
+            # fails the job, since without the alerts no PR can be matched
+            # to the severity that decides the notice.
+            - name: Read open Dependabot alerts
+              id: failing-alerts
+              if: steps.failing-prs.outputs.any == 'true'
+              shell: bash
+              run: |
+                  if ! API_RESPONSE=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/dependabot/alerts?state=open&per_page=100" 2>&1); then
+                      echo "::error::Cannot read the open Dependabot alerts, so no failing PR can be matched to the alerts it fixes. $(echo "$API_RESPONSE" | head -c 300 | tr '\n' ' ')"
+                      exit 1
+                  fi
+                  jq -c '[.[][] | select(.security_advisory.ghsa_id != null)
+                          | {ghsa: .security_advisory.ghsa_id,
+                             severity: (.security_advisory.severity // "" | ascii_downcase),
+                             package: .dependency.package.name,
+                             ecosystem: .dependency.package.ecosystem}]' <<<"$API_RESPONSE" >"$ALERTS_FILE"
+                  echo "$(jq length "$ALERTS_FILE") open Dependabot alert(s)."
+              env:
+                  ALERTS_FILE: ${{ runner.temp }}/dependabot-auto-merge-alerts.json
+                  GH_TOKEN: ${{ steps.notify-app-token.outputs.token || secrets.token || github.token }}
+                  GH_ENTERPRISE_TOKEN: ${{ steps.notify-app-token.outputs.token || secrets.token || github.token }}
+
+            # One comment per PR head. A new head that still fails gets a new
+            # comment, and a rerun at the same head finds the marker and
+            # skips. If the comments cannot be read, post anyway, as
+            # label-review does.
+            - name: Comment on failing PRs that fix high or critical alerts
+              id: notify-failing
+              if: steps.failing-prs.outputs.any == 'true'
+              shell: bash
+              run: |
+                  # Print the @-mentions for the review-team and review-users inputs,
+                  # space-separated. Entries split on commas and whitespace, and a
+                  # leading @ is optional. A team must be org/team and a user a bare
+                  # login. Each name is ASCII letters, digits, - and _, starting with
+                  # a letter or digit, because the result goes into a comment body.
+                  # Any other entry is skipped with a warning. A repeat, in any case,
+                  # is dropped. Keep this function identical in label-review,
+                  # label-pending and notify-failing, as tests/labels.bats compares
+                  # the copies.
+                  build_mentions() {
+                      local kind value pattern what entry key mentions="" seen=" "
+                      local -a entries
+                      for kind in review-team review-users; do
+                          if [ "$kind" = review-team ]; then
+                              value=$REVIEW_TEAM
+                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)?'
+                              what='an org/team slug or a GitHub username'
+                          else
+                              value=$REVIEW_USERS
+                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*'
+                              what='a GitHub username'
+                          fi
+                          read -r -a entries <<<"$(printf '%s' "$value" | tr ',\n\r\t' '    ')"
+                          for entry in ${entries[@]+"${entries[@]}"}; do
+                              entry=${entry#@}
+                              if ! printf '%s\n' "$entry" | LC_ALL=C grep -qxE "$pattern"; then
+                                  echo "::warning::Skipping $kind entry '$entry', which is not $what." >&2
+                                  continue
+                              fi
+                              if [ "$kind" = review-team ] && [ "${entry#*/}" = "$entry" ]; then
+                                  echo "::warning::review-team entry '$entry' is a username. It still gets a mention, but it belongs in review-users." >&2
+                              fi
+                              key=$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')
+                              case $seen in
+                                  *" $key "*) continue ;;
+                              esac
+                              seen="$seen$key "
+                              mentions="$mentions${mentions:+ }@$entry"
+                          done
+                      done
+                      printf '%s' "$mentions"
+                  }
+
+                  # An alert counts for a PR when the PR's title or body names
+                  # its package, as the readiness audit matches them, and its
+                  # ecosystem agrees with the one in the PR's branch name.
+                  # fetch-metadata, which the gates read first, runs only on a
+                  # pull request event, so a scheduled job cannot use it.
+                  # A grouped PR's title names a group, not a package, and its
+                  # body lists each package it updates.
+                  NOTICES=$(jq -cs --slurpfile alerts "$ALERTS_FILE" '
+                      def alerts_ecosystem:
+                          {npm_and_yarn: "npm", bun: "npm", bundler: "rubygems",
+                           pip: "pip", uv: "pip", composer: "composer",
+                           go_modules: "go", maven: "maven", gradle: "maven",
+                           sbt: "maven", nuget: "nuget", cargo: "rust",
+                           hex: "erlang", pub: "pub", github_actions: "actions",
+                           swift: "swift"}[.];
+                      def updated_packages:
+                          [ (.title | capture("[Bb]ump (?<p>.+?)( from | in |$)")? | .p
+                               | select(startswith("the ") | not) | splits(", | and ")),
+                            (.body | scan("Bumps \\[([^\\]]+)\\]") | .[0]),
+                            (.body | scan("Updates `([^`]+)`") | .[0]) ]
+                          | map(select(length > 0)) | unique;
+                      def sanitize: gsub("[`\r\n]"; "");
+                      . as $all
+                      | $all[]
+                      | . as $pr
+                      | ((.head_ref | capture("^dependabot/(?<m>[^/]+)/")? | .m | alerts_ecosystem) // null) as $eco
+                      | updated_packages as $pkgs
+                      | .fixes = ([$alerts[0][] | select(.package | IN($pkgs[]))
+                                   | select($eco == null or .ecosystem == $eco)]
+                                  | unique_by(.ghsa, .package))
+                      | select(any(.fixes[]; .severity | IN("high", "critical")))
+                      | .same = [$all[] | select(.number != $pr.number)
+                                 | select(any(.failing[]; IN($pr.failing[])))
+                                 | .number]
+                      | .failing |= map(sanitize)
+                      | .unseen |= map(sanitize)' "$FAILING_FILE")
+
+                  if [ -z "$NOTICES" ]; then
+                      echo "No failing PR fixes a high or critical alert."
+                      exit 0
+                  fi
+
+                  CC=""
+                  MENTIONS=$(build_mentions)
+                  if [ -n "$MENTIONS" ]; then
+                      CC=$'\n\n'"cc $MENTIONS"
+                  fi
+                  FAILED=0
+                  while read -r NOTICE <&3; do
+                      PR_NUM=$(jq -r '.number' <<<"$NOTICE")
+                      SHA=$(jq -r '.sha' <<<"$NOTICE")
+                      MARKER="<!-- dependabot-auto-merge:failing-checks:$SHA -->"
+                      if BODIES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUM/comments?per_page=100" \
+                          --jq '.[].body' 2>&1); then
+                          if grep -qF "$MARKER" <<<"$BODIES"; then
+                              echo "PR #$PR_NUM already has a failing-checks comment for $SHA, skipping."
+                              continue
+                          fi
+                      else
+                          echo "::warning::Cannot read the comments on PR #$PR_NUM, posting the failing-checks comment anyway. $(echo "$BODIES" | head -c 300 | tr '\n' ' ')"
+                      fi
+                      TEXT=$(jq -r '
+                          def ticks: map("`\(.)`") | join(", ");
+                          "This PR would fix a high or critical Dependabot alert, but it fails \(if .required_known then "a required check" else "its checks" end), so it needs a person.",
+                          "",
+                          (if (.failing | length) > 0 then "- Failing: \(.failing | ticks)"
+                           elif (.unseen | length) == 1 then "- Failing: a check run this workflow cannot read, likely \(.unseen | ticks)"
+                           elif (.unseen | length) > 1 then "- Failing: a check run this workflow cannot read, one of \(.unseen | ticks)"
+                           else "- Failing: a check run this workflow cannot read" end),
+                          "- Fixes: \(.fixes | map("\(.ghsa) (\(.severity), \(.package))") | join(", "))",
+                          (if (.same | length) > 0 then
+                             "", "The same check fails on \(.same | map("#\(.)") | join(", ")), which suggests a problem in the repository rather than in this update."
+                           else empty end)' <<<"$NOTICE")
+                      if gh pr comment "$PR_NUM" --repo "$GITHUB_REPOSITORY" --body "$MARKER"$'\n'"$TEXT$CC"; then
+                          echo "Commented on PR #$PR_NUM."
+                      else
+                          echo "::error::Failed to comment on PR #$PR_NUM."
+                          FAILED=1
+                      fi
+                  done 3<<<"$NOTICES"
+                  exit $FAILED
+              env:
+                  FAILING_FILE: ${{ runner.temp }}/dependabot-auto-merge-failing.jsonl
+                  ALERTS_FILE: ${{ runner.temp }}/dependabot-auto-merge-alerts.json
+                  REVIEW_TEAM: ${{ inputs.review-team }}
+                  REVIEW_USERS: ${{ inputs.review-users }}
+                  GH_TOKEN: ${{ github.token }}
+                  GH_ENTERPRISE_TOKEN: ${{ github.token }}

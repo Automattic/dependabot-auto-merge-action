@@ -19,6 +19,8 @@ setup_file() {
     export REVIEW_STEP="$BATS_FILE_TMPDIR/label-review.sh"
     export PENDING_STEP="$BATS_FILE_TMPDIR/label-pending.sh"
     export MERGE_STEP="$BATS_FILE_TMPDIR/scheduled-merge.sh"
+    export NOTIFY_STEP="$BATS_FILE_TMPDIR/notify-failing.sh"
+    extract_run notify-failing >"$NOTIFY_STEP"
     extract_run label-review >"$REVIEW_STEP"
     extract_run label-pending >"$PENDING_STEP"
     extract_run scheduled-merge >"$MERGE_STEP"
@@ -33,6 +35,7 @@ setup_file() {
     grep -q 'pr comment' "$PENDING_STEP"
     grep -q '^build_mentions() {' "$REVIEW_STEP"
     grep -q '^build_mentions() {' "$PENDING_STEP"
+    grep -q '^build_mentions() {' "$NOTIFY_STEP"
     [ -s "$MERGE_STEP" ]
     bash -n "$MERGE_STEP"
     grep -q 'fromdateiso8601' "$MERGE_STEP"
@@ -269,16 +272,18 @@ mention_line() {
 }
 
 # Steps cannot share functions, so build_mentions is written out in both
-# label steps. The two copies drifting would mention different people for
-# the same inputs depending on the verdict.
-@test "the build_mentions copies in label-review and label-pending are identical" {
+# label steps and in notify-failing. The copies drifting would mention
+# different people for the same inputs depending on which comment it is.
+@test "the build_mentions copies in label-review, label-pending and notify-failing are identical" {
     slice() {
         sed -n '/^build_mentions() {/,/^}/p' "$1"
     }
     review_copy=$(slice "$REVIEW_STEP")
     pending_copy=$(slice "$PENDING_STEP")
+    notify_copy=$(slice "$NOTIFY_STEP")
     [ -n "$review_copy" ]
     [ "$review_copy" = "$pending_copy" ]
+    [ "$review_copy" = "$notify_copy" ]
 }
 
 # --- review -> pass -------------------------------------------------------

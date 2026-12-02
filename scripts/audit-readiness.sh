@@ -1948,6 +1948,13 @@ assemble() {
                         and $caller.review_team == null and $caller.review_users == null)
                   | {id: "review_team_unset", severity: "medium",
                      detail: "the caller sets no review-team or review-users, so a PR that needs a person mentions nobody"}),
+                # In human-only mode the daily run is what tells a person
+                # about a failing Dependabot PR that fixes a high or critical
+                # alert. A caller with no schedule trigger never starts it.
+                (select($caller.present == true and $caller.shape == "recognized"
+                        and $caller.merge_mode.mode == "human-only" and ($caller.triggers.schedule | not))
+                  | {id: "failing_pr_notice_off", severity: "medium",
+                     detail: "the caller is human-only with no schedule trigger, so a failing Dependabot PR that fixes a high or critical alert is never announced; add the README schedule trigger\(if $caller.merge_mode.source == "no schedule trigger" then " with merge-mode: human-only" else "" end)"}),
                 # Colours must stay in sync with the LABELS array in scripts/bootstrap.sh.
                 ([{want: $ft, set: $n.ft, color: "0075ca"},
                   {want: $pend, set: $n.pend, color: "e4e669"},
