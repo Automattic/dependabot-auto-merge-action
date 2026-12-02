@@ -355,6 +355,7 @@ rec() {
     [ "$status" -eq 0 ]
     [[ $output == *"2 repositories were not returned by the sweep"* ]]
     [ "$(jq -r 'select(.repo=="acme/gone")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "not found on github.a8c.com, or not visible to this token, so nothing could be read" ]
+    [ "$(jq -r 'select(.repo=="acme/gone")|.checks.alerts_token.status' "$OUT/repos.jsonl")" = "unknown" ]
     [ "$(jq -r 'select(.repo=="acme/locked")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "the sweep never returned this repository, so nothing could be read" ]
     [ "$(jq -r .sweep_missing "$OUT/run.json")" = "2" ]
 }
