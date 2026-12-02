@@ -16,6 +16,7 @@
     "below_cvss_threshold": { "job": "evaluate_pr", "success": true, "severity": "info", "message": "review_required" },
     "compat_unavailable": { "job": "evaluate_pr", "success": true, "severity": "info", "message": "review_required" },
     "below_compat_threshold": { "job": "evaluate_pr", "success": true, "severity": "info", "message": "review_required" },
+    "major_version_update": { "job": "evaluate_pr", "success": true, "severity": "info", "message": "review_required" },
     "pending": { "job": "evaluate_pr", "success": true, "severity": "info", "message": "gates_passed" },
     "evaluate_error": { "job": "evaluate_pr", "success": false, "severity": "error", "message": "evaluation_failed" },
 
@@ -28,6 +29,7 @@
   "$outcome_notes": {
     "$comment": "Why the list is longer than the gates suggest.",
     "compat_unavailable": "Gate 3 fails closed when no direct dependency carries a usable compatibility score, which is a different signal from a score below the threshold. fetch-metadata writes 0 both when the lookup is off and when Dependabot has no score, so this counts the unscored, exactly as cvss_unavailable does for advisories.",
+    "major_version_update": "Gate 4 routes a PR to review when any updated dependency crosses a major version, whatever its CVSS and compatibility score. It is counted ahead of Gate 3, so a major bump with a low compatibility score reports this outcome. Gate 4 also fails closed when updated-dependencies-json cannot be read, and only that case carries a fail_reason, metadata_unreadable.",
     "evaluate_error": "The emitter runs under always(), so it also fires when the job errored before reaching a verdict. Without its own outcome those runs would either be lost or miscounted as a gate decision.",
     "fast_track": "A person enabled auto-merge with GitHub's button or gh pr merge --auto. GitHub checks their permission before it accepts, so the workflow has no authorization check left to refuse, and there is no refused fast-track to report.",
     "scheduled_merge_merged": "The scheduled job merges directly with gh pr merge --match-head-commit. It never enables auto-merge, so nothing it queues can outlive its evidence, and there is no revoke path left to count.",
@@ -37,6 +39,7 @@
   "fail_reasons": {
     "preflight_fail": ["auto_merge_disabled", "no_required_checks", "repo_metadata_unreadable", "invalid_merge_mode"],
     "preflight_warn": ["auto_merge_unverifiable", "classic_protection_unverifiable", "rulesets_unreadable", "auto_merge_disabled", "no_required_checks"],
+    "major_version_update": ["metadata_unreadable"],
     "compat_unavailable": ["no_usable_score", "no_direct_dependencies", "metadata_unreadable", "pr_files_unreadable", "manifest_diff_missing", "unlisted_direct_changes", "indirect_manifest_change"],
     "evaluate_error": ["fast_track_read_failed", "comment_read_failed", "app_token_mint_failed", "alerts_api_failed", "gate_step_failed", "labeling_failed", "eligibility_write_failed", "unknown"],
     "scheduled_merge_skipped": ["no_eligibility_evidence", "eligibility_withdrawn", "not_mergeable_yet", "auto_merge_enabled"],
@@ -93,6 +96,7 @@
     "below_cvss_threshold": ["pr", "cvss_effective", "cvss_threshold"],
     "compat_unavailable": ["pr", "compat_threshold", "fail_reason"],
     "below_compat_threshold": ["pr", "compat_score", "compat_threshold"],
+    "major_version_update": ["pr", "cvss_effective", "cvss_threshold"],
     "pending": ["pr"],
     "evaluate_error": ["pr", "fail_reason"],
 

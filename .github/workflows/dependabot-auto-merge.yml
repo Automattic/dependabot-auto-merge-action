@@ -359,7 +359,7 @@ jobs:
                       echo "    skip-commit-verification:"
                       echo "        required: true"
                       echo "outputs:"
-                      for out in ghsa-id cvss dependency-type updated-dependencies-json dependency-names; do
+                      for out in ghsa-id cvss dependency-type updated-dependencies-json dependency-names update-type; do
                           echo "    $out:"
                           echo "        value: ${e}{{ steps.meta.outputs.$out }}"
                       done
@@ -1020,7 +1020,60 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
                   GH_ENTERPRISE_TOKEN: ${{ github.token }}
 
-            # Metadata unavailable or gates 2/3 failed — label for human
+            # Gate 4: no major version bump. A major version is where
+            # breaking changes live, so a security fix that needs one goes to
+            # a person however high its CVSS. Every updated dependency is
+            # read, and one major bump routes the whole PR, the way Gate 3
+            # takes the lowest score. fetch-metadata's update-type is the
+            # highest across the PR, so it is read too. Like Gate 3, it runs
+            # for every PR that clears Gate 2, and only its own pass counts.
+            - name: Gate 4 — no major version bump
+              id: update-type
+              if: |
+                  steps.fast-track.outputs.active != 'true' &&
+                  steps.gate2.outputs.pass == 'true'
+              # Explicit so the step runs under `-e -o pipefail` and the bats
+              # suite can drive the extracted script with exactly these flags.
+              shell: bash
+              run: |
+                  MAJOR='version-update:semver-major'
+                  # Metadata that cannot be read fails closed, as it does in
+                  # Gate 3, since a major bump cannot be ruled out.
+                  if ! MAJORS=$(jq -r --arg major "$MAJOR" '
+                      if type != "array" then error("updated-dependencies-json is not an array") else . end
+                      | [.[] | objects | select(.updateType == $major)
+                         | "\(.dependencyName // "?") \(.prevVersion // "?") → \(.newVersion // "?")"]
+                      | unique | "majors=" + join(", ")' <<<"$UPDATED_DEPENDENCIES" 2>&1) || [ -z "$MAJORS" ]; then
+                      echo "::warning::Gate 4: could not read updated-dependencies-json, failing closed. $(echo "$MAJORS" | head -c 300 | tr '\n' ' ')"
+                      {
+                          echo "pass=false"
+                          echo "unavailable-reason=metadata_unreadable"
+                          echo "reason=the updated dependencies could not be read, so a major version update cannot be ruled out"
+                      } >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  MAJORS=$(printf '%s' "${MAJORS#majors=}" | tr -d '\r\n')
+
+                  if [ -z "$MAJORS" ] && [ "$UPDATE_TYPE" != "$MAJOR" ]; then
+                      echo "pass=true" >> "$GITHUB_OUTPUT"
+                      echo "No major version bump (update-type '$UPDATE_TYPE')."
+                      exit 0
+                  fi
+
+                  REASON="the PR is a major version update, which can carry breaking changes"
+                  if [ -n "$MAJORS" ]; then
+                      REASON="the PR includes a major version update ($MAJORS), which can carry breaking changes"
+                  fi
+                  {
+                      echo "pass=false"
+                      echo "reason=$REASON"
+                  } >> "$GITHUB_OUTPUT"
+                  echo "Gate 4 fails: $REASON."
+              env:
+                  UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+                  UPDATED_DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}
+
+            # Metadata unavailable or gates 2 to 4 failed — label for human
             # review. The review and pending labels are mutually exclusive
             # states, so taking one always sheds the other.
             - name: Label — ${{ inputs.review-label }}
@@ -1030,7 +1083,8 @@ jobs:
                   (steps.gate1.outputs.pass == 'true' || steps.gate1-fallback.outputs.pass == 'true') &&
                   (steps.cvss.outputs.available == 'false' ||
                    steps.gate2.outputs.pass == 'false' ||
-                   steps.gate3.outputs.pass == 'false')
+                   steps.gate3.outputs.pass == 'false' ||
+                   steps.update-type.outputs.pass == 'false')
               run: |
                   # Print the @-mentions for the review-team and review-users inputs,
                   # space-separated. Entries split on commas and whitespace, and a
@@ -1087,6 +1141,10 @@ jobs:
                       # on, the lowest-scored of a grouped PR. It is empty
                       # when the score came from PR metadata.
                       REASON="CVSS score ($CVSS${FALLBACK_GHSA:+, $FALLBACK_GHSA}) is below the threshold of $THRESHOLD"
+                  elif [ "$MAJOR_PASS" == "false" ]; then
+                      # Named ahead of Gate 3, because a person has to read
+                      # a major bump whatever its compatibility score.
+                      REASON="$MAJOR_REASON"
                   elif [ -n "$GATE3_REASON" ]; then
                       REASON="$GATE3_REASON"
                   elif [ "$GATE3_AVAILABLE" == "false" ]; then
@@ -1146,6 +1204,8 @@ jobs:
                   COMPAT_SCORE: ${{ steps.gate3.outputs.score }}
                   COMPAT_DEPENDENCY: ${{ steps.gate3.outputs.dependency }}
                   COMPAT_THRESHOLD: ${{ inputs.compatibility-threshold }}
+                  MAJOR_PASS: ${{ steps.update-type.outputs.pass }}
+                  MAJOR_REASON: ${{ steps.update-type.outputs.reason }}
                   REVIEW_TEAM: ${{ inputs.review-team }}
                   REVIEW_USERS: ${{ inputs.review-users }}
                   REVIEW_LABEL: ${{ inputs.review-label }}
@@ -1162,8 +1222,8 @@ jobs:
             # The step also runs when the pending label is already present but
             # the review label still lingers: skipping there would strand the
             # exact both-labels state this step exists to clear.
-            # Gate 3 runs whenever Gate 2 passes, so only its own pass counts
-            # here. A skipped Gate 3 is never read as a passed one.
+            # Gates 3 and 4 run whenever Gate 2 passes, so only their own
+            # passes count here. A skipped gate is never read as a passed one.
             # The merge mode decides only whether this step comments. The
             # label, and every gate above, run the same in both modes.
             - name: Label — ${{ inputs.pending-label }} (passed all gates)
@@ -1172,6 +1232,7 @@ jobs:
                   steps.fast-track.outputs.active != 'true' &&
                   steps.gate2.outputs.pass == 'true' &&
                   steps.gate3.outputs.pass == 'true' &&
+                  steps.update-type.outputs.pass == 'true' &&
                   (!contains(github.event.pull_request.labels.*.name, inputs.pending-label) ||
                    contains(github.event.pull_request.labels.*.name, inputs.review-label))
               run: |
@@ -1289,15 +1350,16 @@ jobs:
                           -f description="$2" -f target_url="$RUN_URL" >/dev/null
                   }
 
-                  # Gate 3 runs for every PR that clears Gate 2, so only its
-                  # own pass counts. A skipped Gate 3 is never read as a
-                  # passed one.
+                  # Gates 3 and 4 run for every PR that clears Gate 2, so
+                  # only their own passes count. A skipped gate is never read
+                  # as a passed one.
                   #
                   # A pass also needs the job to be healthy. always() runs
                   # this step after a cancel or a failure too. Checked here
                   # rather than in `if:` so such a run still withdraws.
                   if [ "$JOB_STATUS" = "success" ] &&
-                      [ "$GATE2_PASS" = "true" ] && [ "$GATE3_PASS" = "true" ]; then
+                      [ "$GATE2_PASS" = "true" ] && [ "$GATE3_PASS" = "true" ] &&
+                      [ "$MAJOR_PASS" = "true" ]; then
                       post_status success "Passed the auto-merge gates at this commit"
                       echo "Recorded eligibility for $HEAD_SHA."
                       exit 0
@@ -1324,6 +1386,7 @@ jobs:
                   JOB_STATUS: ${{ job.status }}
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
                   GATE3_PASS: ${{ steps.gate3.outputs.pass }}
+                  MAJOR_PASS: ${{ steps.update-type.outputs.pass }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
                   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1391,7 +1454,7 @@ jobs:
                       elif [ "$O_FAST_TRACK_AUDIT" = failure ]; then echo comment_read_failed
                       elif [ "$O_APP_TOKEN" = failure ]; then echo app_token_mint_failed
                       elif [ "$O_FALLBACK" = failure ]; then echo alerts_api_failed
-                      elif [[ " $O_META $O_GATE1 $O_CVSS $O_GATE2 $O_GATE3 " == *" failure "* ]]; then echo gate_step_failed
+                      elif [[ " $O_META $O_GATE1 $O_CVSS $O_GATE2 $O_GATE3 $O_MAJOR " == *" failure "* ]]; then echo gate_step_failed
                       elif [[ " $O_LABEL_REVIEW $O_LABEL_PENDING " == *" failure "* ]]; then echo labeling_failed
                       elif [ "$O_RECORD" = failure ]; then echo eligibility_write_failed
                       else echo unknown
@@ -1410,6 +1473,9 @@ jobs:
                       OUTCOME=cvss_unavailable
                   elif [ "$GATE2_PASS" != true ]; then
                       OUTCOME=below_cvss_threshold
+                  elif [ "$MAJOR_PASS" != true ]; then
+                      OUTCOME=major_version_update
+                      REASON=$MAJOR_UNAVAILABLE_REASON
                   elif [ "$GATE3_PASS" != true ] && [ "$GATE3_AVAILABLE" = false ]; then
                       OUTCOME=compat_unavailable
                       REASON=$GATE3_UNAVAILABLE_REASON
@@ -1502,6 +1568,8 @@ jobs:
                   CVSS_THRESHOLD: ${{ inputs.cvss-threshold }}
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
                   GATE3_PASS: ${{ steps.gate3.outputs.pass }}
+                  MAJOR_PASS: ${{ steps.update-type.outputs.pass }}
+                  MAJOR_UNAVAILABLE_REASON: ${{ steps.update-type.outputs.unavailable-reason }}
                   GATE3_AVAILABLE: ${{ steps.gate3.outputs.available }}
                   GATE3_UNAVAILABLE_REASON: ${{ steps.gate3.outputs.unavailable-reason }}
                   COMPAT_SCORE: ${{ steps.gate3.outputs.score }}
@@ -1517,6 +1585,7 @@ jobs:
                   O_CVSS: ${{ steps.cvss.outcome }}
                   O_GATE2: ${{ steps.gate2.outcome }}
                   O_GATE3: ${{ steps.gate3.outcome }}
+                  O_MAJOR: ${{ steps.update-type.outcome }}
                   O_LABEL_REVIEW: ${{ steps.label-review.outcome }}
                   O_LABEL_PENDING: ${{ steps.label-pending.outcome }}
                   O_RECORD: ${{ steps.record-eligibility.outcome }}

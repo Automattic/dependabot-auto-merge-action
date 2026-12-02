@@ -9,7 +9,8 @@ A reusable GitHub Actions workflow that automatically merges Dependabot security
 | 1 | Security advisory (GHSA ID) | required | PR must be a security fix, not a routine bump. Falls back to the Dependabot alerts API when PR metadata names no advisory. An alert counts only when its package, ecosystem, manifest directory and patched version all match the update. |
 | 2 | CVSS severity | ≥ 7.0 | High or critical. Configurable via `cvss-threshold`. A zero-like or out-of-range score means GitHub has no usable CVSS data, so the PR goes to human review instead. |
 | 3 | Compatibility score | ≥ 80% | Direct deps only, going by fetch-metadata's `dependency-type`. Every direct dependency in the PR needs a score, and the lowest one counts. A missing score sends the PR to human review. |
-| 4 | Age gate | 7 days | Scheduled job merges passing PRs after `age-days` days. |
+| 4 | No major version bump | always | A major version is where breaking changes live, so a PR that takes any updated dependency across a major version goes to human review, whatever its CVSS. In a grouped PR one major bump is enough. From v1.10. |
+| 5 | Age gate | 7 days | Scheduled job merges passing PRs after `age-days` days. |
 
 PRs that fail any gate are labelled `sirt-review-required` (or your custom label) and routed for human review. A person who can merge bypasses all gates by enabling auto-merge on the PR with GitHub's own button. The workflow then posts a one-time audit comment recording who enabled it, when, and a link to the workflow run, and applies the `security-fast-track` label as a marker.
 
@@ -457,6 +458,12 @@ The run shows a warning naming the PR and its head commit. The scheduled merge n
 
 What to do: trigger a fresh evaluation. Any new PR event does it, such as applying a label or asking Dependabot to rebase. If the gates pass, the status is written and the next scheduled run merges the PR.
 
+### A PR was routed for review with "the PR includes a major version update"
+
+From v1.10 a security PR that takes any dependency across a major version goes to review, even when its CVSS and compatibility score pass. Before v1.10 the workflow never read Dependabot's `update-type`, so such a PR could merge unattended.
+
+What to do: read the dependency's changelog for breaking changes and check the PR's CI. If it is safe to merge, enable auto-merge on the PR with the button or `gh pr merge --auto`.
+
 ### A PR was routed for review with "the compatibility score for ... was unavailable"
 
 Dependabot publishes a compatibility score only for updates it has enough CI data on, and fetch-metadata reports a missing score as `0`. It also reports `0` when it cannot reach `dependabot-badges.githubapp.com`, which is what happens on github.a8c.com when the caller's `SECEX_EGRESS_RULES` does not list that host. The audit reports this as the `compat_score_unreachable` risk. The workflow treats `0`, and anything that is not a whole number from 1 to 100, as no score, so the PR goes to review rather than reading as a 0% score. In a grouped update every direct dependency needs a score, and the comment names the first one without.
@@ -507,8 +514,9 @@ Runs on every opened/updated/labelled Dependabot PR, and when a person enables a
 3. **Resolve the effective CVSS** — prefer the fetch-metadata score, then the alerts-API score. A score that is empty, non-numeric, numerically zero (`0`, `0.0`, `00`, `.00`), or above `10` is treated as missing metadata: the PR skips Gate 2 and goes straight to `review-label`, and the comment names the score GitHub reported.
 4. **Gate 2** — require CVSS ≥ `cvss-threshold`.
 5. **Gate 3.** Require compatibility score ≥ `compatibility-threshold`% for every direct dependency in the PR. Whether a PR has any is read from fetch-metadata's `dependency-type`, never from which Gate 1 path found the advisory. A PR of only indirect dependencies passes this gate, since fetch-metadata cannot score them, unless it also changes a `package.json` or `composer.json`. Gate 3 reads the PR's diff of those manifests, because Dependabot sometimes bumps direct dependencies to fix an indirect one and fetch-metadata does not list them. Such an unlisted change, a manifest diff GitHub does not send, or a missing score routes the PR to `review-label`.
-6. Apply `review-label` and remove `pending-label` if any gate fails; apply `pending-label` and remove `review-label` if all pass. The two labels are mutually exclusive states — a re-evaluated PR always ends up with exactly one.
-7. **Record the verdict on the head commit.** A pass writes a `success` commit status with the context `dependabot-auto-merge/eligibility` on the commit just evaluated. Any other outcome, including a run that errored before Gate 2 reported, writes `failure` over an earlier `success` on the same commit. A commit with no earlier `success` gets no status at all, so routine updates do not show a red status.
+6. **Gate 4.** Require that no updated dependency crosses a major version. Read from fetch-metadata's `update-type` and from each entry's `updateType` in `updated-dependencies-json`, so a grouped PR with one `version-update:semver-major` entry routes to `review-label`, and the comment names each major bump with its versions. When both Gate 3 and Gate 4 fail, the comment names the major bump. Metadata that cannot be read routes the PR to review too.
+7. Apply `review-label` and remove `pending-label` if any gate fails; apply `pending-label` and remove `review-label` if all pass. The two labels are mutually exclusive states — a re-evaluated PR always ends up with exactly one.
+8. **Record the verdict on the head commit.** A pass writes a `success` commit status with the context `dependabot-auto-merge/eligibility` on the commit just evaluated. Any other outcome, including a run that errored before Gate 2 reported, writes `failure` over an earlier `success` on the same commit. A commit with no earlier `success` gets no status at all, so routine updates do not show a red status.
 
 ### `scheduled-merge` job (triggers on `schedule`)
 
