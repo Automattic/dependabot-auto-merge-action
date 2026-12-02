@@ -685,7 +685,7 @@ phase_repos() {
             start=$((start + 1))
         done
         printf '%s' "$missing" >"$WORK/missing-count"
-        [[ $missing -eq 0 ]] || note "$missing repositories were not returned by the sweep and are reported as unknown"
+        [[ $missing -eq 0 ]] || note "$missing repositories could not be read and are reported as unknown"
         return 0
     fi
 
