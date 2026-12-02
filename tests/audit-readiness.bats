@@ -360,6 +360,28 @@ rec() {
     [ "$(jq -r .sweep_missing "$OUT/run.json")" = "2" ]
 }
 
+@test "a --repo the host does not have is never probed over REST" {
+    # No REST fixtures for acme/gone: every call for it could only 404 and
+    # spend the quota the brake guards, so the probe must not make one.
+    viewer_fixture
+    secrets_fixture QUALITYOPS_DEPENDABOT_ALERTS_TOKEN acme/two
+    base_node | jq '{data: {rateLimit: {cost: 1, remaining: 4999},
+                            r_0: null,
+                            r_1: (. * {nameWithOwner: "acme/two"})},
+                     errors: [{type: "NOT_FOUND", path: ["r_0"],
+                               message: "Could not resolve to a Repository with the name 'acme/gone'."}]}' \
+        | fixture graphql_RepoSet
+    echo 1 >"$GH_STUB_DIR/graphql_RepoSet.exit"
+    GH_HOST=github.a8c.com run "$SCRIPT" --repo acme/gone --repo acme/two --out-dir "$OUT" --format jsonl
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'repos/acme/gone')" -eq 0 ]
+    [ "$(log_count 'repos/acme/two/actions/secrets')" -ge 1 ]
+    [ "$(rec 'select(.repo=="acme/gone")|.verdict')" = "unknown" ]
+    [ "$(jq -r 'select(.repo=="acme/gone")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "not found on github.a8c.com, or not visible to this token, so nothing could be read" ]
+    [ "$(jq -r .unprobed "$OUT/run.json")" = "0" ]
+    [ "$(jq -r .sweep_missing "$OUT/run.json")" = "1" ]
+}
+
 @test "repos the rate limit brake left unqueried are kept and counted" {
     viewer_fixture
     local i repos=()

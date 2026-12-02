@@ -622,8 +622,10 @@ no_caller_alerts_status() {
 
 # A node for a repository nothing could be read from. It keeps the repo visible
 # and lets every check resolve to unknown, which is the honest answer.
+# $2 is the reason to report, and $3 is "not_found" when the host said the repo
+# does not exist, so phase_narrow spends no REST calls on it.
 placeholder_node() {
-    jq -cn --arg r "$1" --arg why "${2:-}" '{
+    jq -cn --arg r "$1" --arg why "${2:-}" --arg kind "${3:-}" '{
         nameWithOwner: $r,
         isArchived: false, isFork: false, isDisabled: false, isEmpty: null,
         isPrivate: null, pushedAt: null,
@@ -631,7 +633,8 @@ placeholder_node() {
         mergeCommitAllowed: null, rebaseMergeAllowed: null,
         viewerPermission: null, hasVulnerabilityAlertsEnabled: null,
         sweep_incomplete: true,
-        sweep_reason: (if $why == "" then null else $why end)
+        sweep_reason: (if $why == "" then null else $why end),
+        sweep_not_found: ($kind == "not_found")
     }'
 }
 
@@ -667,7 +670,7 @@ phase_repos() {
                 if jq -e --arg k "r_$i" '.data[$k] != null' >/dev/null 2>&1 <<<"$body"; then
                     jq -c --arg k "r_$i" '.data[$k]' <<<"$body" >>"$WORK/nodes.jsonl"
                 elif jq -e --arg k "r_$i" 'any(.errors[]?; .type == "NOT_FOUND" and .path == [$k])' >/dev/null 2>&1 <<<"$body"; then
-                    placeholder_node "${REPOS[$i]}" "not found on $HOST, or not visible to this token" >>"$WORK/nodes.jsonl"
+                    placeholder_node "${REPOS[$i]}" "not found on $HOST, or not visible to this token" not_found >>"$WORK/nodes.jsonl"
                     missing=$((missing + 1))
                 else
                     placeholder_node "${REPOS[$i]}" >>"$WORK/nodes.jsonl"
@@ -1414,8 +1417,13 @@ phase_narrow() {
     #
     # The scope matches the in_scope rule in assemble, so a repo brought in by
     # --include-archived or --include-forks is probed like any other.
+    #
+    # A repo the host reported as not found is left out. Every REST call for it
+    # can only 404, each one spends the quota the brake guards, and its verdict
+    # is unknown whatever the probe says.
     jq -r --argjson ia "$INCLUDE_ARCHIVED" --argjson ifk "$INCLUDE_FORKS" --argjson iaf "$INCLUDE_ADVISORY_FORKS" '
-        select(.isDisabled != true)
+        select(.sweep_not_found != true)
+        | select(.isDisabled != true)
         | select($ia or .isArchived != true)
         | select($ifk or .isFork != true)
         | select($iaf or (.nameWithOwner | test("-ghsa-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}$") | not))
