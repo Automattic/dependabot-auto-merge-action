@@ -337,6 +337,43 @@ rec() {
     grep -qx 'acme/three ready pass' <<<"$output"
 }
 
+@test "a --repo the host does not have is reported as not found there and counted" {
+    # A github.com repo audited against GitHub Enterprise: GraphQL nulls its
+    # alias with a NOT_FOUND error. It must say so, not just read unknown.
+    viewer_fixture
+    secrets_fixture "" acme/locked
+    secrets_fixture QUALITYOPS_DEPENDABOT_ALERTS_TOKEN acme/two
+    base_node | jq '{data: {rateLimit: {cost: 1, remaining: 4999},
+                            r_0: null, r_1: null,
+                            r_2: (. * {nameWithOwner: "acme/two"})},
+                     errors: [{type: "NOT_FOUND", path: ["r_0"],
+                               message: "Could not resolve to a Repository with the name 'acme/gone'."},
+                              {type: "FORBIDDEN", path: ["r_1"], message: "Resource not accessible"}]}' \
+        | fixture graphql_RepoSet
+    echo 1 >"$GH_STUB_DIR/graphql_RepoSet.exit"
+    GH_HOST=github.a8c.com run "$SCRIPT" --repo acme/gone --repo acme/locked --repo acme/two --out-dir "$OUT" --format jsonl
+    [ "$status" -eq 0 ]
+    [[ $output == *"2 repositories could not be read"* ]]
+    [ "$(jq -r 'select(.repo=="acme/gone")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "not found on github.a8c.com, or not visible to this token, so nothing could be read" ]
+    [ "$(jq -r 'select(.repo=="acme/gone")|.checks.alerts_token.status' "$OUT/repos.jsonl")" = "unknown" ]
+    [ "$(jq -r 'select(.repo=="acme/locked")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "the sweep never returned this repository, so nothing could be read" ]
+    [ "$(jq -r .sweep_missing "$OUT/run.json")" = "2" ]
+}
+
+@test "repos the rate limit brake left unqueried are kept and counted" {
+    viewer_fixture
+    local i repos=()
+    for i in $(seq 0 15); do repos+=(--repo "acme/r$i"); secrets_fixture "" "acme/r$i"; done
+    base_node | jq '{data: ({rateLimit: {cost: 1, remaining: 10}}
+        + ([range(0; 15)] | map({key: "r_\(.)", value: {nameWithOwner: "acme/r\(.)"}}) | from_entries))}' \
+        | fixture graphql_RepoSet
+    run "$SCRIPT" "${repos[@]}" --out-dir "$OUT" --format jsonl
+    [ "$status" -eq 1 ]
+    [ "$(wc -l <"$OUT/repos.jsonl" | tr -d ' ')" -eq 16 ]
+    [ "$(jq -r 'select(.repo=="acme/r15")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "not queried before the rate limit floor, so nothing could be read" ]
+    [ "$(jq -r .sweep_missing "$OUT/run.json")" = "1" ]
+}
+
 @test "an org page with one unreadable repo is kept rather than shrunk" {
     viewer_fixture
     local r

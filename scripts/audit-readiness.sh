@@ -623,14 +623,15 @@ no_caller_alerts_status() {
 # A node for a repository nothing could be read from. It keeps the repo visible
 # and lets every check resolve to unknown, which is the honest answer.
 placeholder_node() {
-    jq -cn --arg r "$1" '{
+    jq -cn --arg r "$1" --arg why "${2:-}" '{
         nameWithOwner: $r,
         isArchived: false, isFork: false, isDisabled: false, isEmpty: null,
         isPrivate: null, pushedAt: null,
         autoMergeAllowed: null, squashMergeAllowed: null,
         mergeCommitAllowed: null, rebaseMergeAllowed: null,
         viewerPermission: null, hasVulnerabilityAlertsEnabled: null,
-        sweep_incomplete: true
+        sweep_incomplete: true,
+        sweep_reason: (if $why == "" then null else $why end)
     }'
 }
 
@@ -638,7 +639,7 @@ phase_repos() {
     local body cursor="" page=0 has_next=true remaining degraded
 
     if [[ ${#REPOS[@]} -gt 0 ]]; then
-        local doc names i start=0 end
+        local doc names i start=0 end missing=0
         names=$(printf '%s\n' "${REPOS[@]}" | jq -R . | jq -sc .)
         # In chunks of PAGE_SIZE, because one query over every repo is refused
         # with a 502 at around 16 repositories, the same limit the org sweep
@@ -665,8 +666,12 @@ phase_repos() {
             while [[ $i -lt $end ]]; do
                 if jq -e --arg k "r_$i" '.data[$k] != null' >/dev/null 2>&1 <<<"$body"; then
                     jq -c --arg k "r_$i" '.data[$k]' <<<"$body" >>"$WORK/nodes.jsonl"
+                elif jq -e --arg k "r_$i" 'any(.errors[]?; .type == "NOT_FOUND" and .path == [$k])' >/dev/null 2>&1 <<<"$body"; then
+                    placeholder_node "${REPOS[$i]}" "not found on $HOST, or not visible to this token" >>"$WORK/nodes.jsonl"
+                    missing=$((missing + 1))
                 else
                     placeholder_node "${REPOS[$i]}" >>"$WORK/nodes.jsonl"
+                    missing=$((missing + 1))
                 fi
                 i=$((i + 1))
             done
@@ -674,6 +679,13 @@ phase_repos() {
             remaining=$(jq -r '.data.rateLimit.remaining // empty' <<<"$body")
             check_brake "$remaining" || { note "rate limit floor reached during the repository sweep"; break; }
         done
+        while [[ $start -lt ${#REPOS[@]} ]]; do
+            placeholder_node "${REPOS[$start]}" "not queried before the rate limit floor" >>"$WORK/nodes.jsonl"
+            missing=$((missing + 1))
+            start=$((start + 1))
+        done
+        printf '%s' "$missing" >"$WORK/missing-count"
+        [[ $missing -eq 0 ]] || note "$missing repositories could not be read and are reported as unknown"
         return 0
     fi
 
@@ -1724,6 +1736,7 @@ assemble() {
               },
               access: {viewer_permission: $perm, write_access: $trusted},
               sweep_incomplete: (($n.sweep_incomplete // false) == true),
+              sweep_reason: ($n.sweep_reason // null),
               owner: ($teams[$repo] // $nr.owner // {team: null, source: "unmapped", candidates: []}),
               ecosystems: {
                 unsupported: $unsupported,
@@ -1962,10 +1975,11 @@ assemble() {
           # sweep never returned. Only what the REST probe found is real here,
           # so the rest go back to unknown before blockers are derived.
           | (if .sweep_incomplete then
-               .checks |= with_entries(
+               (.sweep_reason // "the sweep never returned this repository") as $why
+               | .checks |= with_entries(
                  if (.value.source // "" | startswith("graphql"))
                  then .value = {status: "unknown",
-                                detail: "the sweep never returned this repository, so nothing could be read",
+                                detail: ($why + ", so nothing could be read"),
                                 source: "sweep_incomplete"}
                  else . end)
              else . end)
