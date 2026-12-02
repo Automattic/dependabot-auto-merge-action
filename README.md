@@ -19,11 +19,11 @@ PRs that fail any gate are labelled `sirt-review-required` (or your custom label
 Each repository picks who merges a PR that clears every gate, with the `merge-mode` input.
 
 - **`unattended`** (the default). The scheduled job merges the PR once it passes the age gate. For simple and internal projects.
-- **`human-only`**. The gates, labels and review comments run as usual, but the scheduled job never merges. A PR that clears every gate gets the pending label and a comment saying it needs a person to review and merge it. A person merges each PR, with the merge button once checks pass, or with "Enable auto-merge" while they are still running. For high-traffic projects, visible open source, and repositories whose default branch rides a deploy train.
+- **`human-only`**. The gates, labels and review comments run as usual, but the scheduled job never merges. A PR that clears every gate gets the pending label and a comment saying it needs a person to review and merge it. Once a day, an open Dependabot PR that fails a required check and would fix a high or critical alert gets a comment saying it needs a person, naming the failing checks and the alerts (see [`notify-failing`](#notify-failing-job-triggers-on-schedule-in-human-only-mode)). A person merges each PR, with the merge button once checks pass, or with "Enable auto-merge" while they are still running. For high-traffic projects, visible open source, and repositories whose default branch rides a deploy train.
 
-Set `review-team`, `review-users` or both in either mode. They are the only inputs that mention anyone, so without them a PR routed to review, or a `human-only` PR ready to merge, gets a label and a comment that reach nobody. In `human-only` mode every PR waits on a person, so they matter more there.
+Set `review-team`, `review-users` or both in either mode. They are the only inputs that mention anyone, so without them a PR routed to review, or a `human-only` PR that is ready to merge or failing its checks, gets a label or a comment that reaches nobody. In `human-only` mode every PR waits on a person, so they matter more there.
 
-Before v1.9 the only way to keep merges human was to drop the `schedule` trigger from the caller. That still works, and the readiness audit reports such a caller as `human-only`, but the input says what it means.
+Before v1.9 the only way to keep merges human was to drop the `schedule` trigger from the caller. That still works, and the readiness audit reports such a caller as `human-only`, but the input says what it means. A `human-only` caller needs the `schedule` trigger from v1.10, since the daily run is what sends the failing-checks comment.
 
 `sirt-review-required` and `auto-merge-pending` are mutually exclusive workflow states: every evaluation applies one and removes the other, so a re-evaluated PR — say after Dependabot rewrites the branch — never carries both.
 
@@ -258,7 +258,7 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 9. Classic branch protection does not restrict who can push to the default branch, or allows the GitHub Actions app when it does.
 10. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
 
-It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, or passes `telemetry-token` without listing `public-api.wordpress.com`, and a caller with neither `review-team` nor `review-users`.
+It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, or passes `telemetry-token` without listing `public-api.wordpress.com`, a caller with neither `review-team` nor `review-users`, and a `human-only` caller with no `schedule` trigger, which never sends the failing-checks comment (`failing_pr_notice_off`).
 
 For a repository with open Dependabot PRs, the audit reads the checks on each one and lists those failing a required check under `dependabot_prs.failing`, with the open alerts each PR would fix. An alert counts when Dependabot linked it to the PR, or when the PR's title or body says it updates the alert's package, since a grouped version update fixes alerts without being linked to them. `dependabot_prs.by_check` groups the PRs by failing check. The same check failing on every PR points at the repository rather than any one dependency. When the default branch names no required check, every failing check counts and `required_known` is false. The audit reads the first 50 PRs and the first 100 open alerts, and `complete` is false when there are more. Any such PR is reported as the `dependabot_prs_failing` risk, `high` when it would fix a high or critical alert.
 
@@ -304,7 +304,7 @@ A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missin
 | `fast-track-label` | string | `'security-fast-track'` | Marker label applied when a person enables auto-merge on a PR. Applying it by hand does nothing. |
 | `review-label` | string | `'sirt-review-required'` | Label applied when a PR fails a gate. |
 | `pending-label` | string | `'auto-merge-pending'` | Label applied when a PR passes all gates. In `unattended` mode the scheduled job merges it after the age gate. In `human-only` mode a person reviews and merges it. |
-| `review-team` | string | `''` | GitHub team slugs (`org/team`), comma- or space-separated, @-mentioned when a PR needs a person. That is the review-required comment and, in `human-only` mode, the ready-to-merge comment. A leading `@` is optional. A bare username still gets a mention, with a warning, since callers before v1.10 had no other way to name a person. Optional, but without it or `review-users` nobody is told. |
+| `review-team` | string | `''` | GitHub team slugs (`org/team`), comma- or space-separated, @-mentioned when a PR needs a person. That is the review-required comment and, in `human-only` mode, the ready-to-merge and failing-checks comments. A leading `@` is optional. A bare username still gets a mention, with a warning, since callers before v1.10 had no other way to name a person. Optional, but without it or `review-users` nobody is told. |
 | `review-users` | string | `''` | GitHub usernames, comma- or space-separated, @-mentioned in the same comments as `review-team`. A leading `@` is optional. Set it alone or with `review-team`. From v1.10. |
 | `runner` | string | `''` | Optional. Runner labels for every job, as a JSON array such as `'["self-hosted","secex","gha-runner-2cpu-4gb"]'`. Empty picks `ubuntu-latest` on github.com and a SecEx runner on github.a8c.com. |
 
@@ -543,9 +543,19 @@ on:
 
 Limits of the evidence: any other workflow in your repo that holds `statuses: write` and uses `GITHUB_TOKEN` also writes as `github-actions[bot]`, so it could write this context. Only people who can already change workflows can set that up.
 
+### `notify-failing` job (triggers on `schedule` in `human-only` mode)
+
+Runs on the caller's cron, only when `merge-mode` is `human-only`, where nothing merges on a schedule and a security fix that fails CI can otherwise sit open with nobody told. From v1.10.
+
+1. List the open Dependabot PRs and read the checks on each one's head commit. A check counts when the default branch requires it, by ruleset or classic protection. When no check is named, every failing check counts. The workflow's own `dependabot-auto-merge/eligibility` status never counts.
+2. Read the open Dependabot alerts, with the same App, `token` secret or `GITHUB_TOKEN` as the Gate 1 fallback. An alert counts for a PR when the PR's title or body names its package and its ecosystem matches the PR's branch. fetch-metadata, which the gates read first, only runs on a pull request event. A failed read fails the job.
+3. Comment on each failing PR that would fix a high or critical alert, mentioning `review-team` and `review-users`. The comment names the failing checks and the alerts, and the other open Dependabot PRs that fail the same check, since one check failing everywhere points at the repository rather than at the update. A hidden marker holds the head commit, so each head gets one comment, and a later run at the same head posts nothing. The job summary lists every failing PR, grouped by check.
+
+The job reads checks with `GITHUB_TOKEN`, which has no `checks` permission, so no caller needs a new one. Commit statuses, which TeamCity and most external CI write, come back with their names. A GitHub Actions check run comes back unreadable, but the commit's combined state still counts it. So a failing check run is still caught, and the comment names the required checks it could be.
+
 ## Telemetry
 
-Each job ends with a "Record telemetry" step. It builds one event per job, or one per PR from the scheduled merge, to the contract in [`docs/telemetry/`](docs/telemetry/schema.md), and writes it to the job log, on a line starting `telemetry: `, and to the job summary.
+Each job but `notify-failing` ends with a "Record telemetry" step. It builds one event per job, or one per PR from the scheduled merge, to the contract in [`docs/telemetry/`](docs/telemetry/schema.md), and writes it to the job log, on a line starting `telemetry: `, and to the job summary.
 
 An event is sent only when the caller passes both `telemetry-endpoint` and `telemetry-token`. The README caller passes them from the organisation secrets `DEPENDABOT_TELEMETRY_ENDPOINT` and `DEPENDABOT_TELEMETRY_TOKEN`, so a repo sends telemetry once its organisation has both, and nothing before that. The endpoint is a wpcom REST route that writes each event to Logstash under `feature:dependabot_auto_merge`. Callers pinned before v1.10 must not pass the two secrets, since an older workflow rejects a secret it does not declare.
 
@@ -557,7 +567,7 @@ On github.a8c.com, SecEx runners send nothing to a host the caller does not list
 
 To turn telemetry off for one repo, leave the two secrets out of its caller.
 
-Every event carries the caller's `merge-mode` as `merge_mode`. In `human-only` mode a preflight finding is a `preflight_warn` with the same reason, `auto_merge_disabled` or `no_required_checks`, that fails preflight in `unattended` mode. A mode other than the two is a `preflight_fail` with `invalid_merge_mode`, and its event carries no `merge_mode`. A scheduled run in `human-only` mode skips preflight and the scheduled merge, so it records nothing.
+Every event carries the caller's `merge-mode` as `merge_mode`. In `human-only` mode a preflight finding is a `preflight_warn` with the same reason, `auto_merge_disabled` or `no_required_checks`, that fails preflight in `unattended` mode. A mode other than the two is a `preflight_fail` with `invalid_merge_mode`, and its event carries no `merge_mode`. A scheduled run in `human-only` mode skips preflight and the scheduled merge, so it records nothing. The `notify-failing` job sends no event either.
 
 To check an event against the contract, copy it from the log into a file as `{"name": <event>}` and run `node docs/telemetry/validate.mjs <file>`.
 
