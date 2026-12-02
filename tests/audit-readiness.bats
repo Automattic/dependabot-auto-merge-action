@@ -353,7 +353,7 @@ rec() {
     echo 1 >"$GH_STUB_DIR/graphql_RepoSet.exit"
     GH_HOST=github.a8c.com run "$SCRIPT" --repo acme/gone --repo acme/locked --repo acme/two --out-dir "$OUT" --format jsonl
     [ "$status" -eq 0 ]
-    [[ $output == *"2 repositories were not returned by the sweep"* ]]
+    [[ $output == *"2 repositories could not be read"* ]]
     [ "$(jq -r 'select(.repo=="acme/gone")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "not found on github.a8c.com, or not visible to this token, so nothing could be read" ]
     [ "$(jq -r 'select(.repo=="acme/gone")|.checks.alerts_token.status' "$OUT/repos.jsonl")" = "unknown" ]
     [ "$(jq -r 'select(.repo=="acme/locked")|.checks.vuln_alerts.detail' "$OUT/repos.jsonl")" = "the sweep never returned this repository, so nothing could be read" ]
