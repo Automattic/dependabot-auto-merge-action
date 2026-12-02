@@ -137,5 +137,18 @@ jobs:
                   ./bin/dependabot-directories.phar "${args[@]}" > "$RUNNER_TEMP/phar.json"
                   php bin/dependabot-directories "${args[@]}" > "$RUNNER_TEMP/source.json"
                   php -r 'json_decode(stream_get_contents(STDIN), flags: JSON_THROW_ON_ERROR);' < "$RUNNER_TEMP/phar.json"
-                  diff "$RUNNER_TEMP/phar.json" "$RUNNER_TEMP/source.json"
+                  # tool_version is the one field meant to differ: the PHAR
+                  # carries its stamp, the source says dev. The next step checks it.
+                  diff <(grep -v '^    "tool_version": ' "$RUNNER_TEMP/phar.json") \
+                      <(grep -v '^    "tool_version": ' "$RUNNER_TEMP/source.json")
+              shell: bash
+
+            - name: Check the PHAR reports the version it was built from
+              # Box stamps `git describe --tags HEAD`, or the short hash when
+              # the checkout has no tags, as a PR checkout does not.
+              run: |
+                  expected="$(git describe --tags HEAD 2>/dev/null || git log --pretty=%h -n1 HEAD)"
+                  ./bin/dependabot-directories.phar --version | tee "$RUNNER_TEMP/version.txt"
+                  [[ $(cat "$RUNNER_TEMP/version.txt") == "dependabot-directories $expected" ]]
+                  [[ $(php -r 'echo json_decode(stream_get_contents(STDIN), flags: JSON_THROW_ON_ERROR)->tool_version;' < "$RUNNER_TEMP/phar.json") == "$expected" ]]
               shell: bash

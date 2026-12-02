@@ -1,6 +1,7 @@
 {
     "banner": "dependabot-directories — map dependency manifests and lockfiles into .github/dependabot.yml.\nSee https://github.com/Automattic/dependabot-auto-merge-action",
     "compression": "GZ",
+    "git-version": "tool_version",
     "directories": ["src"],
     "finder": [
         {

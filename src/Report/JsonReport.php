@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Automattic\DependabotDirectories\Report;
 
 use Automattic\DependabotDirectories\Config\ConfigFile;
+use Automattic\DependabotDirectories\Console\Version;
 use Automattic\DependabotDirectories\Detection\Block;
 
 /**
@@ -57,6 +58,7 @@ final class JsonReport
 
         $report = [
             'schema_version' => self::SCHEMA_VERSION,
+            'tool_version' => Version::current(),
             'repository' => $this->repository,
             'mode' => $this->mode,
             'exit_code' => $exitCode,

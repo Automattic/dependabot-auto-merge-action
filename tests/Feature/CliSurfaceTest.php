@@ -103,9 +103,25 @@ it('shows help on --help and exits 0', function () {
     expect($code)->toBe(0);
     expect($out)->toContain('Usage:')
         ->toContain('--paths-from-file')
+        ->toContain('--version')
         // The global options Symfony adds by default are trimmed away: this
         // tool writes a report to a stream, so verbosity flags would advertise
         // behaviour that does not exist.
         ->not->toContain('--quiet')
         ->not->toContain('--no-interaction');
+});
+
+it('prints the version on --version and exits 0', function (string $flag) {
+    // No repository needed: the flag answers before the arguments are bound.
+    [$code, $out] = runTool([$flag]);
+
+    expect($code)->toBe(0);
+    expect($out)->toBe("dependabot-directories dev\n");
+})->with(['--version', '-V']);
+
+it('prints the version rather than running when --version comes with a run', function () {
+    [$code, $out] = runTool(['acme/widgets', '--detect-only', '--version']);
+
+    expect($code)->toBe(0);
+    expect($out)->toBe("dependabot-directories dev\n");
 });

@@ -66,6 +66,9 @@ it('prints only the detected mappings in detect-only mode', function () {
 
     expect($code)->toBe(0);
     expect($report['schema_version'])->toBe(1);
+    // A source checkout is never stamped. A release PHAR carries its tag,
+    // checked against the tag in release.yml.
+    expect($report['tool_version'])->toBe('dev');
     expect($report['repository'])->toBe('acme/widgets');
     expect($report['mode'])->toBe('detect-only');
     expect($report['exit_code'])->toBe(0);
