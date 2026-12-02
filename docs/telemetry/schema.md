@@ -3,7 +3,7 @@
 Machine-checked. `node docs/telemetry/validate.mjs` validates every example in `examples.json` against `event-schema.json`, against the log2logstash whitelist, and against the field types `feature:ai_review` already writes into the same index. The bats suite runs it in both directions, so `bats tests/telemetry-contract.bats` is the shorter command.
 
 ```
-Checked 19 example payloads against 15 declared outcomes.
+Checked 20 example payloads against 16 declared outcomes.
 Largest body 764 bytes, cap 8192.
 No problems found.
 ```
@@ -62,11 +62,13 @@ A passing example, the case where every gate cleared:
 
 ## Outcomes
 
-Fifteen, each pinned to one job.
+Sixteen, each pinned to one job.
 
 - Preflight: `preflight_pass`, `preflight_warn`, `preflight_fail`
-- Evaluation: `fast_track`, `no_advisory`, `cvss_unavailable`, `below_cvss_threshold`, `compat_unavailable`, `below_compat_threshold`, `pending`, `evaluate_error`
+- Evaluation: `fast_track`, `no_advisory`, `cvss_unavailable`, `below_cvss_threshold`, `major_version_update`, `compat_unavailable`, `below_compat_threshold`, `pending`, `evaluate_error`
 - Scheduled merge: `scheduled_merge_merged`, `scheduled_merge_skipped`, `scheduled_merge_failed`, `scheduled_merge_evidence_unreadable`
+
+`major_version_update` is new in v1.10. Gate 4 sends a PR to review when any updated dependency crosses a major version, and the outcome is counted ahead of Gate 3's two, so a major bump with a low compatibility score reports this one.
 
 `success` is false for four of them, `preflight_fail`, `evaluate_error`, `scheduled_merge_failed` and `scheduled_merge_evidence_unreadable`. A PR routed to human review is the action working correctly, so every gate outcome stays `success: true` and `severity: info`. That keeps a review-routing spike out of any failure alert, and `cvss_unavailable` gets its own panel and its own alert instead.
 

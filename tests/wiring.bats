@@ -313,3 +313,35 @@ job_block() {
     run extract_key preflight-checks env
     grep -qxF 'MERGE_MODE: ${{ inputs.merge-mode }}' <<<"$output"
 }
+
+# --- Gate 4, no major version bump (QAO-937) --------------------------------
+
+@test "Gate 4 runs for every PR that clears Gate 2, as Gate 3 does" {
+    gate4=$(extract_if update-type)
+    [ -n "$gate4" ]
+    [ "$gate4" = "$(extract_if gate3)" ]
+}
+
+@test "Gate 4 reads fetch-metadata's update-type and every updated dependency" {
+    run extract_key update-type env
+    grep -qxF 'UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}' <<<"$output"
+    grep -qxF 'UPDATED_DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}' <<<"$output"
+}
+
+@test "a failed Gate 4 routes the PR to review with its reason" {
+    grep -qF "steps.update-type.outputs.pass == 'false'" <<<"$(extract_if label-review)"
+    run extract_key label-review env
+    grep -qxF 'MAJOR_PASS: ${{ steps.update-type.outputs.pass }}' <<<"$output"
+    grep -qxF 'MAJOR_REASON: ${{ steps.update-type.outputs.reason }}' <<<"$output"
+}
+
+@test "a PR is marked pending only on Gate 4's own pass" {
+    # A skipped Gate 4 has no pass output, so `!= 'false'` would fail open.
+    grep -qF "steps.update-type.outputs.pass == 'true'" <<<"$(extract_if label-pending)"
+}
+
+@test "eligibility and telemetry read Gate 4's pass" {
+    grep -qxF 'MAJOR_PASS: ${{ steps.update-type.outputs.pass }}' <<<"$(extract_key record-eligibility env)"
+    grep -qxF 'MAJOR_PASS: ${{ steps.update-type.outputs.pass }}' <<<"$(extract_key telemetry-evaluate env)"
+    grep -qxF 'O_MAJOR: ${{ steps.update-type.outcome }}' <<<"$(extract_key telemetry-evaluate env)"
+}

@@ -138,13 +138,13 @@ evaluation() {
     export GATE1_PASS=false FALLBACK_PASS=true FALLBACK_GHSA=GHSA-gggg-hhhh-iiii
     export ALERTS_CREDENTIAL=app
     export CVSS_AVAILABLE=true CVSS_REPORTED=9.8 CVSS_VALUE=9.8 CVSS_THRESHOLD=7.0
-    export GATE2_PASS=true
+    export GATE2_PASS=true MAJOR_PASS=true
     export GATE3_PASS=true GATE3_AVAILABLE=true GATE3_UNAVAILABLE_REASON="" COMPAT_SCORE=94
     export COMPAT_THRESHOLD=80 COMPAT_DEPENDENCY=webpack
     export WITHDRAWN=""
     export O_META=success O_FAST_TRACK=success O_FAST_TRACK_AUDIT=skipped
     export O_GATE1=success O_APP_TOKEN=success O_FALLBACK=success O_CVSS=success
-    export O_GATE2=success O_GATE3=success O_LABEL_REVIEW=skipped
+    export O_GATE2=success O_GATE3=success O_MAJOR=success O_LABEL_REVIEW=skipped
     export O_LABEL_PENDING=success O_RECORD=success
 }
 
@@ -265,6 +265,31 @@ evaluate() {
     valid
 }
 
+@test "a major version bump is major_version_update, with the CVSS that passed" {
+    evaluation
+    export MAJOR_PASS=false DEPENDENCY_NAMES=mocha
+    evaluate
+    [ "$(field outcome)" = "major_version_update" ]
+    [ "$(field cvss_effective)" = "9.8" ]
+    [ "$(field fail_reason)" = "<absent>" ]
+    valid
+}
+
+@test "a major version bump is counted ahead of a Gate 3 failure" {
+    evaluation
+    export MAJOR_PASS=false GATE3_PASS=false COMPAT_SCORE=40
+    evaluate
+    [ "$(field outcome)" = "major_version_update" ]
+    valid
+}
+
+@test "a skipped Gate 4 is never counted as pending" {
+    evaluation
+    export MAJOR_PASS="" O_MAJOR=skipped
+    evaluate
+    [ "$(field outcome)" != "pending" ]
+}
+
 @test "a compatibility score below the threshold" {
     evaluation
     export GATE3_PASS=false COMPAT_SCORE=62
@@ -305,7 +330,7 @@ evaluate() {
 @test "each failed step names its own error reason" {
     local pair step reason
     for pair in O_FAST_TRACK:fast_track_read_failed O_FAST_TRACK_AUDIT:comment_read_failed \
-        O_FALLBACK:alerts_api_failed O_META:gate_step_failed O_GATE3:gate_step_failed \
+        O_FALLBACK:alerts_api_failed O_META:gate_step_failed O_GATE3:gate_step_failed O_MAJOR:gate_step_failed \
         O_LABEL_PENDING:labeling_failed O_RECORD:eligibility_write_failed; do
         step=${pair%%:*} reason=${pair#*:}
         evaluation

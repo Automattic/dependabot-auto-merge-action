@@ -37,14 +37,14 @@ setup() {
 
 HEAD=1111111111111111111111111111111111111111
 
-# Run the record step for $HEAD with Gate 2's pass output as $1 and Gate 3's
-# pass output as $2. Gate 3 runs for every PR that clears Gate 2, so its own
-# pass is the only thing that counts. The job status is $JOB_STATUS, success
+# Run the record step for $HEAD with Gate 2's pass output as $1, Gate 3's
+# as $2 and Gate 4's as $3 (default true). Gates 3 and 4 run for every PR
+# that clears Gate 2, so their own passes are the only thing that counts. The job status is $JOB_STATUS, success
 # unless a test sets it. The flags match what the step's `shell: bash`
 # expands to in Actions.
 record() {
     HEAD_SHA=$HEAD RUN_URL=https://example.test/run JOB_STATUS="${JOB_STATUS:-success}" \
-        GATE2_PASS="$1" GATE3_PASS="${2:-}" \
+        GATE2_PASS="$1" GATE3_PASS="${2:-}" MAJOR_PASS="${3-true}" \
         bash --noprofile --norc -e -o pipefail "$RECORD_STEP"
 }
 
@@ -69,6 +69,18 @@ status_post_key() {
         : >"$GITHUB_OUTPUT"
         IFS=: read -r gate2 gate3_pass <<<"$verdict"
         record "$gate2" "$gate3_pass"
+        log_has_call '-X POST' "statuses/$HEAD" 'state=failure'
+        [ "$(log_count 'state=success')" -eq 0 ]
+    done
+}
+
+@test "a major version bump records no success and withdraws earlier evidence" {
+    : >"$GH_STUB_DIR/$(status_post_key)"
+    statuses_fixture "$HEAD" "$(commit_status success 'github-actions[bot]')"
+    # Gate 4 failed, and Gate 4 errored before writing a pass.
+    for major in false ''; do
+        : >"$GH_STUB_LOG"
+        record true true "$major"
         log_has_call '-X POST' "statuses/$HEAD" 'state=failure'
         [ "$(log_count 'state=success')" -eq 0 ]
     done

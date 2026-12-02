@@ -200,6 +200,33 @@
     "compat_dependency": "axios"
   },
 
+  "major_version_update": {
+    "feature": "dependabot_auto_merge",
+    "source": "dependabot-auto-merge",
+    "outcome": "major_version_update",
+    "job": "evaluate_pr",
+    "repo": "Automattic/some-repo",
+    "github_host": "github.com",
+    "ci_provider": "github_actions",
+    "build_url": "https://github.com/Automattic/some-repo/actions/runs/1234567910",
+    "event_id": "github.com-1234567910-1-evaluate_pr",
+    "event_action": "opened",
+    "duration": 15.2,
+    "pr": "492",
+    "pr_head_sha": "9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b",
+    "ghsa_id": "GHSA-mmmm-nnnn-pppp",
+    "gate1_source": "alerts_api",
+    "dependency_names": "mocha",
+    "dependency_type": "direct:development",
+    "alerts_credential": "app",
+    "cvss_reported": "7.5",
+    "cvss_effective": 7.5,
+    "cvss_threshold": 7.0,
+    "compat_score": 88,
+    "compat_threshold": 80,
+    "compat_dependency": "mocha"
+  },
+
   "pending": {
     "feature": "dependabot_auto_merge",
     "source": "dependabot-auto-merge",
