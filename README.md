@@ -159,10 +159,12 @@ Detection is remote. It reads the file list from the git trees API plus a handfu
 | `--allow-full-clone` | Permit a full clone when the server refuses a blobless one |
 | `--force` | Proceed past the sanity cap of 50 mappings |
 | `--format=json` | Print one JSON document on stdout instead of the report. Needs `--dry-run` or `--detect-only`. From v1.9.1 |
+| `--version` | Print the release the PHAR was built from, or `dev` from a source checkout. From v1.10 |
 
 `--format=json` is for scripts, such as the platform-workflows audit. The document carries:
 
 - `schema_version`, now `1`. Renaming or removing a field bumps it.
+- `tool_version`, the release tag the PHAR was built from, such as `v1.10`. A run from a source checkout says `dev`. From v1.10.
 - `repository`, the `owner/repo` given.
 - `mode`, `detect-only` or `dry-run`, and `exit_code`, which matches the process exit code.
 - `detected` and `missing`, each a list of `{ecosystem, directory, glob, members}`. `missing` is the gap a real run would append. It is `null` when the run stopped before reading the config, as `--detect-only` and a refused config do.

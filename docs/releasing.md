@@ -14,7 +14,7 @@ git tag -a v1.7.1 -m v1.7.1
 git push ghe v1.7.1
 ```
 
-The tag starts `release.yml`, which builds the PHAR and creates the github.a8c.com release. Wait for it to finish, and edit the release notes there if needed.
+The tag starts `release.yml`, which builds the PHAR and creates the github.a8c.com release. Box stamps the tag into the PHAR, and the job fails unless the PHAR's `--version` and its JSON report's `tool_version` both name the tag. Wait for it to finish, and edit the release notes there if needed.
 
 ## 2. Check what github.com will receive
 
@@ -63,3 +63,11 @@ The two hosts now carry the same PHAR. Download it from github.com and check its
 ```bash
 cd "$(mktemp -d)" && gh release download v1.7.1 -R github.com/Automattic/dependabot-auto-merge-action --pattern 'dependabot-directories.phar*' && shasum -a 256 -c dependabot-directories.phar.sha256
 ```
+
+From v1.10 the PHAR also names its release:
+
+```bash
+php dependabot-directories.phar --version
+```
+
+It prints `dependabot-directories v1.10` for the v1.10 tag.

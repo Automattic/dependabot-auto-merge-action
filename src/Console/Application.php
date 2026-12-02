@@ -29,20 +29,19 @@ use Symfony\Component\Console\Output\StreamOutput;
 final class Application extends SymfonyApplication
 {
     public const NAME = 'dependabot-directories';
-    public const VERSION = '1.0.0';
 
     public function __construct()
     {
-        parent::__construct(self::NAME, self::VERSION);
+        parent::__construct(self::NAME, Version::current());
 
         $this->setCatchExceptions(false);
         $this->setAutoExit(false);
     }
 
     /**
-     * Trim the global options to just `--help`.
+     * Trim the global options to `--help` and `--version`.
      *
-     * Symfony's defaults (`--quiet`, `--verbose`, `--ansi`, `--version`,
+     * Symfony's other defaults (`--quiet`, `--verbose`, `--ansi`,
      * `--no-interaction`) mean nothing to a tool whose entire output is a
      * report written straight to a stream, and listing them in the help text
      * would advertise behaviour that does not exist.
@@ -51,6 +50,7 @@ final class Application extends SymfonyApplication
     {
         return new InputDefinition([
             new InputOption('help', 'h', InputOption::VALUE_NONE, 'Display help for the command'),
+            new InputOption('version', 'V', InputOption::VALUE_NONE, 'Display the release this tool was built from'),
         ]);
     }
 
@@ -85,6 +85,14 @@ final class Application extends SymfonyApplication
         $application->setDefaultCommand(self::NAME, true);
 
         $input = new ArgvInput(array_merge([self::NAME], $argv));
+
+        // Checked before --help, as Symfony itself does, and before the
+        // arguments are bound, so `--version` needs no repository.
+        if ($input->hasParameterOption(['--version', '-V'], true)) {
+            fwrite($out, sprintf("%s %s\n", self::NAME, Version::current()));
+
+            return 0;
+        }
 
         if ($input->hasParameterOption(['--help', '-h'], true)) {
             self::describe($command, $out);
