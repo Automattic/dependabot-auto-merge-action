@@ -1897,10 +1897,13 @@ jobs:
                   # own eligibility status is never CI, so it never counts.
                   # Without the checks permission a check run comes back as
                   # null, with an error gh reports by exiting non-zero. The
-                  # rollup state still counts it, so a failed rollup that no
-                  # readable context explains is a failing check run. It is
-                  # counted when nothing names the required checks, or when a
-                  # required check is not among the readable ones.
+                  # rollup state still counts it. So with no readable required
+                  # check failing, a failed rollup counts as a failing check run
+                  # when nothing names the required checks, or when a required
+                  # check is not among the readable ones. When a readable check
+                  # that is not required also fails, it may be the cause
+                  # instead, so the notice says the PR may fail, rather than
+                  # stay silent on a required check it cannot see.
                   # shellcheck disable=SC2016
                   QUERY='query FailingChecks($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) {
@@ -1935,9 +1938,10 @@ jobs:
                           | {number: $pr.number, title: $pr.title, body: ($pr.body // ""), head_ref: $pr.headRefName,
                              sha: $sha, required_known: $known, unseen: $unseen,
                              failing: (if $known then [$failed[] | select(IN($required[]))] else $failed end),
-                             hidden_failing: ($hidden > 0 and ($rollup.state | IN("FAILURE", "ERROR"))
-                                              and ($failed | length) == 0 and ($own_failed | not)
-                                              and (($known | not) or ($unseen | length) > 0))}
+                             hidden_certain: (($failed | length) == 0 and ($own_failed | not))}
+                          | .hidden_failing = ($hidden > 0 and ($rollup.state | IN("FAILURE", "ERROR"))
+                                               and (.failing | length) == 0
+                                               and (($known | not) or ($unseen | length) > 0))
                           | select((.failing | length) > 0 or .hidden_failing)' <<<"$OUT" 2>&1); then
                           echo "::warning::Cannot read the checks on PR #$PR_NUM, so it is left out. $(echo "$RESULT" | head -c 300 | tr '\n' ' ')"
                           continue
@@ -2100,7 +2104,8 @@ jobs:
                                  | select(any(.failing[]; IN($pr.failing[])))
                                  | .number]
                       | .failing |= map(sanitize)
-                      | .unseen |= map(sanitize)' "$FAILING_FILE")
+                      | .unseen |= map(sanitize)
+                      | .fixes |= map(.package |= sanitize)' "$FAILING_FILE")
 
                   if [ -z "$NOTICES" ]; then
                       echo "No failing PR fixes a high or critical alert."
@@ -2128,13 +2133,15 @@ jobs:
                       fi
                       TEXT=$(jq -r '
                           def ticks: map("`\(.)`") | join(", ");
-                          "This PR would fix a high or critical Dependabot alert, but it fails \(if .required_known then "a required check" else "its checks" end), so it needs a person.",
+                          (if (.failing | length) == 0 and (.hidden_certain | not) then "may fail" else "fails" end) as $fails
+                          | "This PR would fix a high or critical Dependabot alert, but it \($fails) \(if .required_known then "a required check" else "its checks" end), so it needs a person.",
                           "",
                           (if (.failing | length) > 0 then "- Failing: \(.failing | ticks)"
+                           elif (.hidden_certain | not) then "- Failing: possibly a check run this workflow cannot read\(if (.unseen | length) > 0 then " (\(.unseen | ticks))" else "" end), since a check that is not required also fails"
                            elif (.unseen | length) == 1 then "- Failing: a check run this workflow cannot read, likely \(.unseen | ticks)"
                            elif (.unseen | length) > 1 then "- Failing: a check run this workflow cannot read, one of \(.unseen | ticks)"
                            else "- Failing: a check run this workflow cannot read" end),
-                          "- Fixes: \(.fixes | map("\(.ghsa) (\(.severity), \(.package))") | join(", "))",
+                          "- Fixes: \(.fixes | map("\(.ghsa) (\(.severity), `\(.package)`)") | join(", "))",
                           (if (.same | length) > 0 then
                              "", "The same check fails on \(.same | map("#\(.)") | join(", ")), which suggests a problem in the repository rather than in this update."
                            else empty end)' <<<"$NOTICE")

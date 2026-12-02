@@ -117,6 +117,15 @@ comments() {
         >"$GH_STUB_DIR/GET_repos_acme_widgets_issues_${pr}_comments_per_page_100"
 }
 
+# Print the body of the last comment posted, decoded from the shell-quoted
+# log line.
+comment_body() {
+    local line
+    line=$(grep -F 'pr comment' "$GH_STUB_LOG" | tail -1)
+    eval "set -- $line"
+    printf '%s\n' "${@: -1}"
+}
+
 # Run the job's steps in order, skipping the rest once the find step sets
 # any=false, as their `if:` does. The flags match `shell: bash` in Actions.
 sweep() {
@@ -376,4 +385,45 @@ This PR would fix a high or critical Dependabot alert, but it fails a required c
     run sweep
     [ "$(log_count 'pr comment')" -eq 1 ]
     ! grep -F 'pr comment' "$GH_STUB_LOG" | grep -qF 'tests\` @everyone'
+}
+
+@test "a failing optional status does not hide a required check run the token cannot read" {
+    # ci/lint is readable and failing but not required. The required
+    # unit-tests is an Actions check run, which comes back as null. Either
+    # may be why the rollup failed, so the comment says the PR may fail.
+    required_checks 'unit-tests'
+    open_prs 29:qs
+    checks_reply "$HEAD" FAILURE null 'ci/lint=FAILURE'
+    alerts qs:critical
+    comments 29
+    run sweep
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    body=$(comment_body)
+    grep -qF 'but it may fail a required check' <<<"$body"
+    grep -qF -- '- Failing: possibly a check run this workflow cannot read (`unit-tests`), since a check that is not required also fails' <<<"$body"
+}
+
+@test "a check run the token cannot read is stated as failing when nothing else explains it" {
+    required_checks 'unit-tests'
+    open_prs 29:qs
+    checks_reply "$HEAD" FAILURE null 'ci/lint=SUCCESS'
+    alerts qs:critical
+    comments 29
+    run sweep
+    body=$(comment_body)
+    grep -qF 'but it fails a required check' <<<"$body"
+    grep -qF -- '- Failing: a check run this workflow cannot read, likely `unit-tests`' <<<"$body"
+}
+
+@test "a scoped package name sits in a code span, so it mentions nobody" {
+    open_prs 29:@babel/core
+    checks_reply "$HEAD" FAILURE 'ci/tests=FAILURE'
+    alerts @babel/core:critical
+    comments 29
+    run sweep
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    body=$(comment_body)
+    grep -qF -- '- Fixes: GHSA-aaaa-bbbb-0001 (critical, `@babel/core`)' <<<"$body"
+    ! grep -qE '(^|[^`])@babel/core' <<<"$body"
 }
