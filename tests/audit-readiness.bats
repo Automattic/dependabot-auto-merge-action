@@ -362,7 +362,7 @@ rec() {
 
 @test "repos the rate limit brake left unqueried are kept and counted" {
     viewer_fixture
-    local r i repos=()
+    local i repos=()
     for i in $(seq 0 15); do repos+=(--repo "acme/r$i"); secrets_fixture "" "acme/r$i"; done
     base_node | jq '{data: ({rateLimit: {cost: 1, remaining: 10}}
         + ([range(0; 15)] | map({key: "r_\(.)", value: {nameWithOwner: "acme/r\(.)"}}) | from_entries))}' \
