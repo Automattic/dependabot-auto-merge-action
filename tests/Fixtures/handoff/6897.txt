@@ -1,0 +1,12 @@
+Bump dompurify from 3.4.17 to 3.4.18 in the npm-security group across 1 directory
+
+---
+updated-dependencies:
+- dependency-name: dompurify
+  dependency-version: 3.4.18
+  dependency-type: direct:production
+- dependency-name: glob
+  dependency-version: 14.0.6
+  dependency-type: direct:production
+  update-type: version-update:semver-major
+...

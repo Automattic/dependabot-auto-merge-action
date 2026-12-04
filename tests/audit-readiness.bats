@@ -853,15 +853,13 @@ with_input() {
     [[ "$(rec .checks.caller_workflow.detail)" == *"no schedule trigger, so nothing merges"* ]]
 }
 
-# In human-only mode the daily run posts the failing-PR notice (QAO-934), so
-# a caller without the schedule trigger never gets it.
-@test "a human-only caller with no schedule trigger reports that no failing-PR notice is sent" {
+@test "a human-only caller with no schedule trigger reports a high risk for missing reviewer mentions" {
     repo_set "$NO_SCHEDULE | $(with_input merge-mode "'human-only'")"
     run_audit
     [ "$(rec .checks.caller_workflow.status)" = "pass" ]
-    [ "$(rec '.risks[] | select(.id == "failing_pr_notice_off") | .severity')" = "medium" ]
+    [ "$(rec '.risks[] | select(.id == "failing_pr_notice_off") | .severity')" = "high" ]
     detail=$(rec '.risks[] | select(.id == "failing_pr_notice_off") | .detail')
-    [[ $detail == *"is never announced; add the README schedule trigger" ]]
+    [[ $detail == *"never mentions reviewers; add the README schedule trigger" ]]
 }
 
 @test "a caller made human-only by dropping its schedule is told to add the mode with the trigger" {

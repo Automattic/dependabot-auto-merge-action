@@ -220,6 +220,19 @@ sweep() {
     [ "$(log_count 'pr comment')" -eq 0 ]
 }
 
+@test "the failing-checks sweep skips a superseded PR and still notifies on another" {
+    export EXCLUDED_PRS='[25]'
+    open_prs 25:qs 29:qs
+    checks_reply "$HEAD" FAILURE 'ci/tests=FAILURE'
+    alerts qs:critical
+    comments 29
+    run sweep
+    [ "$status" -eq 0 ]
+    [ "$(log_count 'pr comment')" -eq 1 ]
+    log_has_call 'pr comment 29' 'GHSA-aaaa-bbbb-0001'
+    [ "$(log_count 'number=25')" -eq 0 ]
+}
+
 @test "no open Dependabot PR reads nothing else" {
     echo '[]' >"$GH_STUB_DIR/pr_list"
     run sweep
