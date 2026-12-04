@@ -1,0 +1,14 @@
+[
+  {
+    "number": 6896, "user": {"login": "dependabot[bot]"}, "state": "open",
+    "head": {"ref": "dependabot/npm_and_yarn/blocks/dompurify-3.4.18", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "base": {"ref": "trunk", "sha": "cccccccccccccccccccccccccccccccccccccccc"}, "labels": [{"name": "sirt-review-required"}],
+    "body": "Bumps [dompurify] from 3.4.17 to 3.4.18."
+  },
+  {
+    "number": 6897, "user": {"login": "dependabot[bot]"}, "state": "open",
+    "head": {"ref": "dependabot/npm_and_yarn/npm-security", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    "base": {"ref": "trunk", "sha": "cccccccccccccccccccccccccccccccccccccccc"}, "labels": [{"name": "sirt-review-required"}],
+    "body": "Updates `dompurify` from 3.4.17 to 3.4.18\n\nUpdates `glob` from 7.2.3 to 14.0.6"
+  }
+]

@@ -40,7 +40,7 @@ on:
                 type: string
                 default: 'squash'
             merge-mode:
-                description: 'Who merges a PR that clears every gate. unattended: the scheduled job merges it once it passes the age gate. human-only: the gates, labels and review comments run as usual, the scheduled job never merges, and a person merges each PR.'
+                description: 'Who merges a PR that clears every gate. unattended: the scheduled job merges it once it passes the age gate. human-only: a person merges each PR, and scheduled ready comments mention reviewers on labelled PRs once checks settle.'
                 type: string
                 default: 'unattended'
             fast-track-label:
@@ -1091,10 +1091,8 @@ jobs:
                   # leading @ is optional. A team must be org/team and a user a bare
                   # login. Each name is ASCII letters, digits, - and _, starting with
                   # a letter or digit, because the result goes into a comment body.
-                  # Any other entry is skipped with a warning. A repeat, in any case,
-                  # is dropped. Keep this function identical in label-review,
-                  # label-pending and notify-failing, as tests/labels.bats compares
-                  # the copies.
+                  # Invalid entries are warned about and duplicates are dropped.
+                  # Keep this function identical across all comment steps for tests/labels.bats.
                   build_mentions() {
                       local kind value pattern what entry key mentions="" seen=" "
                       local -a entries
@@ -1157,20 +1155,10 @@ jobs:
                       REASON="compatibility score for $COMPAT_DEPENDENCY ($COMPAT_SCORE%) is below the required $COMPAT_THRESHOLD%"
                   fi
                   CC=""
-                  MENTIONS=$(build_mentions)
-                  if [ -n "$MENTIONS" ]; then
-                      CC=" cc $MENTIONS"
+                  if [ "${MERGE_MODE:-unattended}" != human-only ]; then
+                      MENTIONS=$(build_mentions)
+                      CC="${MENTIONS:+ cc $MENTIONS}"
                   fi
-                  # Comment before labelling. Under `bash -e` a failed edit
-                  # aborts the step, and the reviewer notification is the part
-                  # a human still needs when that happens.
-                  # The comment goes out once per reason. A PR opened by
-                  # Dependabot fires several events in a second (opened, then
-                  # one labeled per label), and each run reaches this step.
-                  # The hidden marker carries a checksum of the reason, so a
-                  # repeat is skipped and a changed reason still gets its own
-                  # comment. If the comments cannot be read, post anyway: a
-                  # duplicate is better than a reviewer who is never told.
                   MARKER="<!-- dependabot-auto-merge:review-routing:$(printf '%s' "$REASON" | cksum | cut -d' ' -f1) -->"
                   POST=true
                   if BODIES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
@@ -1194,6 +1182,7 @@ jobs:
                   # the both-labels state.
                   gh pr edit "$PR_URL" --add-label "$REVIEW_LABEL" --remove-label "$PENDING_LABEL"
               env:
+                  MERGE_MODE: ${{ inputs.merge-mode }}
                   METADATA_AVAILABLE: ${{ steps.cvss.outputs.available }}
                   GATE2_PASS: ${{ steps.gate2.outputs.pass }}
                   CVSS: ${{ steps.cvss.outputs.value }}
@@ -1225,8 +1214,6 @@ jobs:
             # exact both-labels state this step exists to clear.
             # Gates 3 and 4 run whenever Gate 2 passes, so only their own
             # passes count here. A skipped gate is never read as a passed one.
-            # The merge mode decides only whether this step comments. The
-            # label, and every gate above, run the same in both modes.
             - name: Label — ${{ inputs.pending-label }} (passed all gates)
               id: label-pending
               if: |
@@ -1237,85 +1224,10 @@ jobs:
                   (!contains(github.event.pull_request.labels.*.name, inputs.pending-label) ||
                    contains(github.event.pull_request.labels.*.name, inputs.review-label))
               run: |
-                  # Print the @-mentions for the review-team and review-users inputs,
-                  # space-separated. Entries split on commas and whitespace, and a
-                  # leading @ is optional. A team must be org/team and a user a bare
-                  # login. Each name is ASCII letters, digits, - and _, starting with
-                  # a letter or digit, because the result goes into a comment body.
-                  # Any other entry is skipped with a warning. A repeat, in any case,
-                  # is dropped. Keep this function identical in label-review,
-                  # label-pending and notify-failing, as tests/labels.bats compares
-                  # the copies.
-                  build_mentions() {
-                      local kind value pattern what entry key mentions="" seen=" "
-                      local -a entries
-                      for kind in review-team review-users; do
-                          if [ "$kind" = review-team ]; then
-                              value=$REVIEW_TEAM
-                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)?'
-                              what='an org/team slug or a GitHub username'
-                          else
-                              value=$REVIEW_USERS
-                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*'
-                              what='a GitHub username'
-                          fi
-                          read -r -a entries <<<"$(printf '%s' "$value" | tr ',\n\r\t' '    ')"
-                          for entry in ${entries[@]+"${entries[@]}"}; do
-                              entry=${entry#@}
-                              if ! printf '%s\n' "$entry" | LC_ALL=C grep -qxE "$pattern"; then
-                                  echo "::warning::Skipping $kind entry '$entry', which is not $what." >&2
-                                  continue
-                              fi
-                              if [ "$kind" = review-team ] && [ "${entry#*/}" = "$entry" ]; then
-                                  echo "::warning::review-team entry '$entry' is a username. It still gets a mention, but it belongs in review-users." >&2
-                              fi
-                              key=$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')
-                              case $seen in
-                                  *" $key "*) continue ;;
-                              esac
-                              seen="$seen$key "
-                              mentions="$mentions${mentions:+ }@$entry"
-                          done
-                      done
-                      printf '%s' "$mentions"
-                  }
-
-                  # In human-only mode nothing merges a passing PR, so tell a
-                  # person it is ready. Comment before labelling, as
-                  # label-review does, so a failed edit still leaves the
-                  # notice. The comment goes out once per PR: the same burst
-                  # of Dependabot events that label-review dedupes reaches
-                  # this step too. If the comments cannot be read, post
-                  # anyway. Unattended mode posts nothing.
-                  if [ "$MERGE_MODE" = human-only ]; then
-                      MARKER="<!-- dependabot-auto-merge:ready-for-review -->"
-                      POST=true
-                      if BODIES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
-                          --jq '.[].body' 2>&1); then
-                          if grep -qF "$MARKER" <<<"$BODIES"; then
-                              echo "Ready-for-review comment already exists, skipping."
-                              POST=false
-                          fi
-                      else
-                          echo "::warning::Cannot read the comments on PR #$PR_NUMBER, posting the ready-for-review comment anyway. $(echo "$BODIES" | head -c 300 | tr '\n' ' ')"
-                      fi
-                      if [ "$POST" = true ]; then
-                          CC=""
-                          MENTIONS=$(build_mentions)
-                          if [ -n "$MENTIONS" ]; then
-                              CC=" cc $MENTIONS"
-                          fi
-                          gh pr comment "$PR_URL" --body "$MARKER"$'\n'"This PR passed every gate. It needs a person to review and merge it.$CC"
-                      fi
-                  fi
                   gh pr edit "$PR_URL" --add-label "$PENDING_LABEL" --remove-label "$REVIEW_LABEL"
               env:
-                  MERGE_MODE: ${{ inputs.merge-mode }}
-                  REVIEW_TEAM: ${{ inputs.review-team }}
-                  REVIEW_USERS: ${{ inputs.review-users }}
                   PENDING_LABEL: ${{ inputs.pending-label }}
                   REVIEW_LABEL: ${{ inputs.review-label }}
-                  PR_NUMBER: ${{ github.event.pull_request.number }}
                   PR_URL: ${{ github.event.pull_request.html_url }}
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   GH_ENTERPRISE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1592,6 +1504,220 @@ jobs:
                   O_LABEL_PENDING: ${{ steps.label-pending.outcome }}
                   O_RECORD: ${{ steps.record-eligibility.outcome }}
 
+    reconcile-prs:
+        name: Hand off ready Dependabot PRs
+        runs-on: ${{ fromJSON(inputs.runner != '' && inputs.runner || (github.server_url == 'https://github.com' && '["ubuntu-latest"]' || '["self-hosted","secex","gha-runner-2cpu-4gb"]')) }}
+        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'
+        concurrency:
+            group: dependabot-auto-merge-reconcile
+            cancel-in-progress: false
+        outputs:
+            excluded: ${{ steps.reconcile-prs.outputs.excluded }}
+        steps:
+            - name: Point gh at this host
+              run: echo "GH_HOST=${GITHUB_SERVER_URL#https://}" >> "$GITHUB_ENV"
+            - name: Hand off ready Dependabot PRs
+              id: reconcile-prs
+              shell: bash
+              run: |
+                  build_mentions() {
+                      local kind value pattern what entry key mentions="" seen=" "
+                      local -a entries
+                      for kind in review-team review-users; do
+                          if [ "$kind" = review-team ]; then
+                              value=$REVIEW_TEAM
+                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)?'
+                              what='an org/team slug or a GitHub username'
+                          else
+                              value=$REVIEW_USERS
+                              pattern='[A-Za-z0-9][A-Za-z0-9_-]*'
+                              what='a GitHub username'
+                          fi
+                          read -r -a entries <<<"$(printf '%s' "$value" | tr ',\n\r\t' '    ')"
+                          for entry in ${entries[@]+"${entries[@]}"}; do
+                              entry=${entry#@}
+                              if ! printf '%s\n' "$entry" | LC_ALL=C grep -qxE "$pattern"; then
+                                  echo "::warning::Skipping $kind entry '$entry', which is not $what." >&2
+                                  continue
+                              fi
+                              if [ "$kind" = review-team ] && [ "${entry#*/}" = "$entry" ]; then
+                                  echo "::warning::review-team entry '$entry' is a username. It still gets a mention, but it belongs in review-users." >&2
+                              fi
+                              key=$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')
+                              case $seen in
+                                  *" $key "*) continue ;;
+                              esac
+                              seen="$seen$key "
+                              mentions="$mentions${mentions:+ }@$entry"
+                          done
+                      done
+                      printf '%s' "$mentions"
+                  }
+
+                  api="repos/$GITHUB_REPOSITORY"
+                  prs=$(gh api --paginate --slurp "$api/pulls?state=open&per_page=100" |
+                      jq -c '.[][] | select(.user.login == "dependabot[bot]")') || {
+                      echo "::warning::Cannot list open Dependabot PRs."
+                      exit 0
+                  }
+
+                  metadata() {
+                      local pr=$1 number=$2 commits files
+                      commits=$(gh api --paginate --slurp "$api/pulls/$number/commits?per_page=100") || return
+                      files=$(gh api --paginate --slurp "$api/pulls/$number/files?per_page=100") || return
+                      jq -cen --argjson pr "$pr" --argjson commits "$commits" --argjson files "$files" '
+                          def lock: test("(^|/)([^/]+\\.lock(\\.json)?|[^/]*[-.]lock\\.(json|ya?ml)|npm-shrinkwrap\\.json|bun\\.lockb|go\\.sum|Package\\.resolved|gradle\\.lockfile)$");
+                          def field($key):
+                              capture("(?m)^ *" + $key + ": (?<value>[^\\r\\n]+)").value?
+                              | gsub("^[\u0027\" ]+|[\u0027\" ]+$"; "");
+                          ($files | add | map(.filename)) as $paths
+                          | ($commits | add | last | select(.sha == $pr.head.sha and .author.login == "dependabot[bot]")
+                              | .commit.message) as $message
+                          | [$message | capture("(?m)^---\\r?\nupdated-dependencies:\\r?\n(?<yaml>[\\s\\S]+?)^\\.\\.\\.\\r?$") | .yaml
+                              | splits("(?m)^ *- ") | select(test("\\S"))] as $rows
+                          | [$rows[] | {name: field("dependency-name"), version: field("dependency-version"),
+                                        major: any(field("update-type"); . == "version-update:semver-major")}
+                              | select(.name != "" and .version != "")] as $deps
+                          | select(($deps | length) > 0 and ($deps | length) == ($rows | length))
+                          | {deps: $deps, locks: [$paths[] | select(lock)], manifests: [$paths[] | select(lock | not)]}'
+                  }
+
+                  # shellcheck disable=SC2016
+                  query='query ReadyChecks($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) {
+                      pullRequest(number: $number) {
+                        state
+                        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+                      }
+                    }
+                  }'
+
+                  check_state() {
+                      local number=$1 sha=$2 checks
+                      checks=$(gh api graphql -f query="$query" -f owner="${GITHUB_REPOSITORY%%/*}" \
+                          -f name="${GITHUB_REPOSITORY#*/}" -F number="$number") || return
+                      jq -er --arg sha "$sha" '
+                          .data.repository.pullRequest
+                          | .commits.nodes[0].commit as $commit
+                          | select(.state == "OPEN" and $commit.oid == $sha and ($commit | has("statusCheckRollup")))
+                          | if $commit.statusCheckRollup == null then "NONE" else $commit.statusCheckRollup.state end' <<<"$checks"
+                  }
+
+                  records=()
+                  excluded=()
+                  while IFS= read -r pr; do
+                      [ -n "$pr" ] || continue
+                      if ! number=$(jq -er '.number | numbers' <<<"$pr") ||
+                          ! sha=$(jq -er '.head.sha | strings' <<<"$pr"); then
+                          echo "::warning::Cannot read a Dependabot PR number or head SHA."
+                          continue
+                      fi
+                      if ! state=$(check_state "$number" "$sha"); then
+                          echo "::warning::Cannot read the current checks on PR #$number."
+                          state=UNKNOWN
+                      fi
+                      if ! entry=$(metadata "$pr" "$number"); then
+                          echo "::warning::Cannot read dependency metadata on PR #$number."
+                          entry='{"deps":[]}'
+                      fi
+                      records+=("$(jq -c --arg state "$state" --argjson metadata "$entry" '
+                          {number, sha: .head.sha, base: .base.ref, ecosystem: (.head.ref | split("/")[1]),
+                           labels: [.labels[]?.name | ascii_downcase], state: $state} + $metadata' <<<"$pr")")
+                  done <<<"$prs"
+
+                  decisions=$(printf '%s\n' "${records[@]}" | jq -cs --arg review "$REVIEW_LABEL" --arg pending "$PENDING_LABEL" '
+                      def parts: sub("^v"; "") | split(".") | map(tonumber) + [0,0,0,0,0,0] | .[:6];
+                      def at_least($old):
+                          . == $old or
+                          (([., $old] | all(.[]; test("^v?[0-9]{1,9}(\\.[0-9]{1,9}){0,5}$"))) and
+                           ((. | parts) >= ($old | parts)));
+                      def covers($a):
+                          . as $b
+                          | .number != $a.number and .base == $a.base and .ecosystem == $a.ecosystem
+                            and (.deps != [] and $a.deps != [])
+                            and ($a.manifests - .manifests | length == 0)
+                            and (.locks - $a.locks | length > 0)
+                            and all($a.deps[]; . as $dep
+                                | any($b.deps[]; .name == $dep.name and (.version | at_least($dep.version))));
+                      # A cover without a handoff label is never pinged, so it must not silence the PR it covers.
+                      def can_cover: (.state | IN("SUCCESS", "NONE", "PENDING", "EXPECTED"))
+                          and any(.labels[]; . == ($review | ascii_downcase) or . == ($pending | ascii_downcase));
+                      def supersedes($a):
+                          . as $b
+                          | can_cover and covers($a)
+                          and (.number < $a.number or ($a | can_cover and covers($b) | not));
+                      . as $prs
+                      | .[] | . as $pr
+                      | .superseded = [$prs[] | select(supersedes($pr)) | .number]
+                      | .covers = [$prs[] | . as $other | select($pr | supersedes($other)) | .number]')
+
+                  handoff() {
+                      local pr=$1 number=$2 label checks key marker comments details
+                      label=$(jq -r --arg review "$REVIEW_LABEL" --arg pending "$PENDING_LABEL" '
+                          if (.labels | index($review | ascii_downcase)) != null then "review"
+                          elif (.labels | index($pending | ascii_downcase)) != null then "pending"
+                          else "" end' <<<"$pr") || return
+                      if [ -z "$label" ]; then
+                          echo "skipped (no handoff label)"
+                          return
+                      fi
+                      case $(jq -r '.state' <<<"$pr") in
+                          SUCCESS) checks="Checks pass." ;;
+                          FAILURE | ERROR) checks="Checks fail: a person needs to look at why." ;;
+                          NONE) checks="No checks." ;;
+                          *)
+                              echo "skipped (checks unsettled)"
+                              return
+                              ;;
+                      esac
+
+                      key=$(jq -r 'if .deps == [] then .sha
+                          else [.deps[] | "\(.name)@\(.version)"] | unique | tojson | gsub("--"; "\\u002d\\u002d") end' <<<"$pr") || return
+                      marker="<!-- dependabot-auto-merge:ready:$key -->"
+                      comments=$(gh api --paginate --slurp "$api/issues/$number/comments?per_page=100" |
+                          jq -c '[.[][] | select(.user.login == "github-actions[bot]")]') || return
+                      if jq -e --arg marker "$marker" 'any(.[]; .body | split("\n") | index($marker) != null)' <<<"$comments" >/dev/null; then
+                          echo "already posted"
+                          return
+                      fi
+                      details=$(jq -r --arg label "$label" --argjson comments "$comments" '
+                          def safe: gsub("[`\r\n]"; "");
+                          (if $label == "review" then
+                              ([$comments[] | select(.body | startswith("<!-- dependabot-auto-merge:review-routing:"))] | last) as $routing
+                              | if $routing.html_url then "See the [label comment](\($routing.html_url))."
+                                elif $routing then "See the label comment above."
+                                else "This PR has the review label." end
+                           else "This PR passed every gate." end),
+                          (if .covers != [] then "Covers: \(.covers | map("#\(.)") | join(", "))." else empty end),
+                          ([.deps[] | select(.major) | "`\(.name | safe)` → \(.version | safe)"] | unique
+                           | if length > 0 then "Major bumps: \(join(", "))." else empty end)' <<<"$pr") || return
+                      gh pr comment "$number" --repo "$GITHUB_REPOSITORY" \
+                          --body "$marker"$'\n'"Ready for a person."$'\n'"$checks"$'\n\n'"${details}${mentions:+$'\n\n'cc $mentions}" >&2 || return
+                      echo "ready posted"
+                  }
+
+                  mentions=$(build_mentions)
+                  while IFS= read -r pr; do
+                      [ -n "$pr" ] || continue
+                      number=$(jq -r '.number' <<<"$pr")
+                      if jq -e '.superseded != []' <<<"$pr" >/dev/null; then
+                          result="skipped superseded"
+                          excluded+=("$number")
+                      elif ! result=$(handoff "$pr" "$number"); then
+                          echo "::warning::Cannot complete the ready handoff on PR #$number."
+                          result="skipped (handoff error)"
+                      fi
+                      echo "- #$number: $result" >>"$GITHUB_STEP_SUMMARY"
+                  done <<<"$decisions"
+                  echo "excluded=$(printf '%s\n' "${excluded[@]}" | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)')" >>"$GITHUB_OUTPUT"
+              env:
+                  REVIEW_LABEL: ${{ inputs.review-label }}
+                  PENDING_LABEL: ${{ inputs.pending-label }}
+                  REVIEW_TEAM: ${{ inputs.review-team }}
+                  REVIEW_USERS: ${{ inputs.review-users }}
+                  GH_TOKEN: ${{ github.token }}
+                  GH_ENTERPRISE_TOKEN: ${{ github.token }}
+
     # Runs daily. Finds PRs labelled with the pending label that have cleared
     # the age gate and merges the ones GitHub would merge now. PRs also carrying the
     # review label are excluded: a stale pending label from before a PR was
@@ -1846,7 +1972,9 @@ jobs:
     notify-failing:
         name: Notify on failing security PRs
         runs-on: ${{ fromJSON(inputs.runner != '' && inputs.runner || (github.server_url == 'https://github.com' && '["ubuntu-latest"]' || '["self-hosted","secex","gha-runner-2cpu-4gb"]')) }}
-        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'
+        needs: reconcile-prs
+        if: |
+            !cancelled() && inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'
         # A step's `if:` cannot read secrets, so the App check is made here.
         env:
             APP_CONFIGURED: ${{ secrets.app-client-id != '' && secrets.app-private-key != '' }}
@@ -1868,6 +1996,8 @@ jobs:
                   : >"$FAILING_FILE"
                   PRS=$(gh pr list --repo "$GITHUB_REPOSITORY" --author "app/dependabot" \
                       --state open --limit 100 --json number,title,body,headRefName)
+                  PRS=$(jq -c --argjson excluded "${EXCLUDED_PRS:-[]}" \
+                      '[.[] | select(.number | IN($excluded[]) | not)]' <<<"$PRS")
                   if [ "$(jq length <<<"$PRS")" -eq 0 ]; then
                       echo "No open Dependabot PRs."
                       echo "any=false" >> "$GITHUB_OUTPUT"
@@ -1970,6 +2100,7 @@ jobs:
                   } >> "$GITHUB_STEP_SUMMARY"
               env:
                   FAILING_FILE: ${{ runner.temp }}/dependabot-auto-merge-failing.jsonl
+                  EXCLUDED_PRS: ${{ needs.reconcile-prs.outputs.excluded }}
                   GH_TOKEN: ${{ github.token }}
                   GH_ENTERPRISE_TOKEN: ${{ github.token }}
 

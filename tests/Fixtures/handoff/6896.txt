@@ -1,0 +1,8 @@
+Bump dompurify from 3.4.17 to 3.4.18 in /blocks
+
+---
+updated-dependencies:
+- dependency-name: dompurify
+  dependency-version: 3.4.18
+  dependency-type: direct:production
+...

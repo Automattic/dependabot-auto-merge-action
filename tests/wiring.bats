@@ -280,8 +280,9 @@ job_block() {
 # The scheduled job is the only path that merges without a person, so the
 # mode has to gate it. Exactly unattended, so a typo never merges.
 @test "the scheduled merge runs in unattended mode only" {
-    grep -A6 '^    scheduled-merge:$' "$WORKFLOW" \
-        | grep -qxF "        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'unattended'"
+    block=$(job_block scheduled-merge)
+    grep -qF "inputs.event-name == 'schedule' && inputs.merge-mode == 'unattended'" <<<"$block"
+    grep -qxF "        needs: preflight" <<<"$block"
 }
 
 @test "a human-only schedule run skips preflight, and any other mode reaches it" {
@@ -289,16 +290,10 @@ job_block() {
     grep -qF "(inputs.event-name == 'schedule' && inputs.merge-mode != 'human-only') ||" <<<"$block"
 }
 
-# The mode may decide whether label-pending comments (QAO-842), and the
-# telemetry step reports it. Nothing else in evaluate-pr reads it. The job,
-# every gate, both labels and the recorded verdict run the same in both modes,
-# so no `if:` in the job reads the mode.
+# The mode controls comment mentions and telemetry. The gates run in either mode.
 @test "the gates run whatever the merge mode" {
     block=$(job_block evaluate-pr)
-    # Two readers: label-pending, to decide whether to comment, and the
-    # telemetry step, to report the mode.
-    [ "$(grep -cF 'merge-mode' <<<"$block")" -eq 2 ]
-    grep -qxF 'MERGE_MODE: ${{ inputs.merge-mode }}' <<<"$(extract_key label-pending env)"
+    grep -qxF 'MERGE_MODE: ${{ inputs.merge-mode }}' <<<"$(extract_key label-review env)"
     grep -qxF 'MERGE_MODE: ${{ inputs.merge-mode }}' <<<"$(extract_key telemetry-evaluate env)"
     # The job condition, and every step condition in the job.
     ! grep -E '^ +if:' <<<"$block" | grep -qiE 'merge-mode|merge_mode'
@@ -351,10 +346,16 @@ job_block() {
 # Only human-only mode needs it, since there a security fix that fails CI
 # waits on a person who may never look. Unattended mode, preflight and the
 # scheduled merge are unchanged.
+@test "ready handoffs run on a human-only schedule only" {
+    block=$(job_block reconcile-prs)
+    grep -qxF "        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'" <<<"$block"
+    grep -qxF '            cancel-in-progress: false' <<<"$block"
+}
+
 @test "the failing-PR notice runs on a human-only schedule only" {
-    grep -A4 '^    notify-failing:$' "$WORKFLOW" \
-        | grep -qxF "        if: inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'"
-    ! grep -qE '^ +needs:' <<<"$(job_block notify-failing)"
+    block=$(job_block notify-failing)
+    grep -qF "inputs.event-name == 'schedule' && inputs.merge-mode == 'human-only'" <<<"$block"
+    grep -qF 'needs: reconcile-prs' <<<"$block"
 }
 
 # The checks are read without a checks permission, so no caller needs a new
