@@ -512,6 +512,54 @@ caller_secret() {
         }'
 }
 
+# Where the caller grants vulnerability-alerts: read. Prints "both", "workflow",
+# "job" or "none", or "?" when the job that calls dependabot-auto-merge.yml
+# cannot be found. The workflow-level block is the top-level permissions key,
+# and the job-level block is that key directly under the calling job, found as
+# caller_secret finds it. read-all and write-all grant it too. Comments are
+# skipped, and a flow mapping on the line of the key itself is read as written.
+caller_grants_alerts() {
+    awk '
+        function grants(s) {
+            return s ~ /(^|[{,[:space:]])vulnerability-alerts[ ]*:[ ]*["\047]?(read|write)/ ||
+                   s ~ /^[ ]*permissions[ ]*:[ ]*["\047]?(read|write)-all/
+        }
+        function indent(s) { return match(s, /[^ ]/) - 1 }
+        function blank(s) { return s ~ /^[ ]*(#|$)/ }
+        # Whether the permissions key at line k, indented ki, grants the scope.
+        function block(k, ki,    i) {
+            if (grants(line[k])) return 1
+            for (i = k + 1; i <= NR; i++) {
+                if (blank(line[i])) continue
+                if (indent(line[i]) <= ki) return 0
+                if (grants(line[i])) return 1
+            }
+            return 0
+        }
+        { line[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) if (line[i] ~ /^permissions[ ]*:/) { w = block(i, 0); break }
+            for (i = 1; i <= NR; i++) if (line[i] ~ /dependabot-auto-merge\.yml@/) { u = i; break }
+            if (!u) { print "?"; exit }
+            ui = indent(line[u])
+            for (i = u - 1; i >= 1; i--) {
+                if (blank(line[i])) continue
+                ji = indent(line[i])
+                if (ji < ui) { j = i; break }
+            }
+            if (!j) { print "?"; exit }
+            ci = -1
+            for (i = j + 1; i <= NR; i++) {
+                if (blank(line[i])) continue
+                ii = indent(line[i])
+                if (ii <= ji) break
+                if (ci < 0) ci = ii
+                if (ii == ci && line[i] ~ /^[ ]*permissions[ ]*:/) { b = block(i, ci); break }
+            }
+            print (w && b) ? "both" : w ? "workflow" : b ? "job" : "none"
+        }'
+}
+
 # Whether the secrets list on stdin names $1.
 secret_listed() { jq -e --arg n "$1" '(.secrets // []) | any(.name == $n)' >/dev/null 2>&1; }
 
@@ -574,12 +622,20 @@ actions_secret_status() {
 # The alerts credential for repository $1, which has no caller yet. Sets
 # want_secret, token_status and token_detail in the caller's scope.
 #
-# Both App secrets pass, since the README caller passes them. Otherwise the
-# configured token passes. One App secret without the other fails and names
-# the missing one, because the README caller would then fall back to
-# GITHUB_TOKEN.
+# On github.com it passes outright: the README caller grants
+# vulnerability-alerts: read, and GITHUB_TOKEN then reads the alerts. Elsewhere
+# both App secrets pass, since the GHES README caller passes them. Otherwise
+# the configured token passes. One App secret without the other fails and
+# names the missing one, because the caller would then fall back to
+# GITHUB_TOKEN, which cannot read alerts on GitHub Enterprise Server.
 no_caller_alerts_status() {
     local repo=$1 id_result key_result tok_result id_status key_status tok_status
+    if [[ $HOST == github.com ]]; then
+        want_secret=""
+        token_status=pass
+        token_detail="the README caller grants vulnerability-alerts: read, so GITHUB_TOKEN reads the Dependabot alerts"
+        return
+    fi
     actions_secret_status "$repo" "$APP_CLIENT_ID_SECRET"; id_result=$SECRET_RESULT
     actions_secret_status "$repo" "$APP_PRIVATE_KEY_SECRET"; key_result=$SECRET_RESULT
     id_status=${id_result%%$'\t'*}
@@ -616,7 +672,7 @@ no_caller_alerts_status() {
     else
         want_secret="$APP_CLIENT_ID_SECRET,$APP_PRIVATE_KEY_SECRET,$ALERTS_TOKEN_SECRET"
         token_status=fail
-        token_detail="no GitHub App secrets '$APP_CLIENT_ID_SECRET' and '$APP_PRIVATE_KEY_SECRET' and no token '$ALERTS_TOKEN_SECRET'; GITHUB_TOKEN cannot read the Dependabot alerts API, so every indirect-dependency security PR will fail"
+        token_detail="no GitHub App secrets '$APP_CLIENT_ID_SECRET' and '$APP_PRIVATE_KEY_SECRET' and no token '$ALERTS_TOKEN_SECRET'; GITHUB_TOKEN cannot read the Dependabot alerts API on $HOST, so every indirect-dependency security PR will fail"
     fi
 }
 
@@ -1315,12 +1371,14 @@ probe_repo() {
 
     # --- is an alerts credential actually wired up? ---------------------------
     #
-    # GITHUB_TOKEN cannot read the Dependabot alerts API under any
-    # configuration, so a repo without a credential loses every
+    # A repo whose workflow cannot read the Dependabot alerts API loses every
     # indirect-dependency security PR. A caller passes either a GitHub App
-    # (app-client-id and app-private-key) or a token, both as Actions secrets. Secret *values* are never readable; names are, which is enough
-    # to tell "wired" from "not wired".
-    local want_secret caller_text app_id="" app_key="" result
+    # (app-client-id and app-private-key) or a token, both as Actions secrets.
+    # Secret *values* are never readable; names are, which is enough to tell
+    # "wired" from "not wired". With neither, the workflow uses GITHUB_TOKEN,
+    # which reads alerts only on github.com, and only when the caller grants
+    # vulnerability-alerts: read in both of its permissions blocks.
+    local want_secret caller_text app_id="" app_key="" result grant
     local id_result key_result id_status key_status
     caller_text=$(jq -r '.caller.text // empty' <<<"$node" 2>/dev/null)
     if [[ -n $caller_text ]]; then
@@ -1332,8 +1390,9 @@ probe_repo() {
     [[ $app_key == "?" ]] && app_key=""
 
     if [[ -z $caller_text ]]; then
-        # Not adopted yet. The README caller passes the App, and the token
-        # caller passes the configured token, so either one is ready.
+        # Not adopted yet. On github.com the README caller grants
+        # vulnerability-alerts: read. Elsewhere the GHES README caller passes
+        # the App, and the token caller passes the configured token.
         no_caller_alerts_status "$repo"
     elif [[ -n $app_id && -n $app_key ]]; then
         # The workflow mints from the App ahead of any token, so the token
@@ -1372,15 +1431,46 @@ probe_repo() {
     elif [[ $want_secret == "?" ]]; then
         token_status=unknown
         token_detail="cannot find the job that calls the workflow in the caller, so cannot tell which secret it passes"
+    elif [[ -z $want_secret && $HOST == github.com ]]; then
+        grant=$(caller_grants_alerts <<<"$caller_text")
+        case $grant in
+            both)
+                token_status=pass
+                token_detail="the caller grants vulnerability-alerts: read, so GITHUB_TOKEN reads the Dependabot alerts" ;;
+            workflow)
+                token_status=fail
+                token_detail="the caller grants vulnerability-alerts: read at workflow level but not in the calling job's permissions block, so GITHUB_TOKEN cannot read the Dependabot alerts API" ;;
+            job)
+                token_status=fail
+                token_detail="the caller grants vulnerability-alerts: read in the calling job but not in the workflow-level permissions block, so GITHUB_TOKEN cannot read the Dependabot alerts API" ;;
+            none)
+                token_status=fail
+                token_detail="the caller passes no GitHub App or token secret and does not grant vulnerability-alerts: read, so GITHUB_TOKEN cannot read the Dependabot alerts API; add vulnerability-alerts: read to both permissions blocks" ;;
+            *)
+                token_status=unknown
+                token_detail="cannot find the job that calls the workflow in the caller, so cannot tell whether it grants vulnerability-alerts: read" ;;
+        esac
     elif [[ -z $want_secret ]]; then
         token_status=fail
-        token_detail="the caller passes no GitHub App or token secret, so the workflow falls back to GITHUB_TOKEN, which cannot read the Dependabot alerts API"
+        token_detail="the caller passes no GitHub App or token secret, so the workflow falls back to GITHUB_TOKEN, which cannot read the Dependabot alerts API on $HOST"
     else
         actions_secret_status "$repo" "$want_secret"; result=$SECRET_RESULT
         token_status=${result%%$'\t'*}
         token_detail=${result#*$'\t'}
-        if [[ $token_status == fail ]]; then
-            token_detail="$token_detail; GITHUB_TOKEN cannot read the Dependabot alerts API, so every indirect-dependency security PR will fail"
+        if [[ $token_status == fail && $HOST != github.com ]]; then
+            token_detail="$token_detail; GITHUB_TOKEN cannot read the Dependabot alerts API on $HOST, so every indirect-dependency security PR will fail"
+        fi
+    fi
+
+    # A missing secret reaches the workflow empty, and half an App mints
+    # nothing, so either way it falls back to GITHUB_TOKEN. On github.com that
+    # still reads alerts when the caller grants vulnerability-alerts: read.
+    if [[ -n $caller_text && $token_status == fail && $HOST == github.com && -n $want_secret ]]; then
+        if [[ $(caller_grants_alerts <<<"$caller_text") == both ]]; then
+            token_status=pass
+            token_detail="$token_detail, but the caller grants vulnerability-alerts: read, so the workflow falls back to GITHUB_TOKEN, which reads the Dependabot alerts"
+        else
+            token_detail="$token_detail; the workflow falls back to GITHUB_TOKEN, which reads alerts only if the caller grants vulnerability-alerts: read in both permissions blocks"
         fi
     fi
 
@@ -1604,6 +1694,40 @@ assemble() {
              | select(length > 0)]
             | first // null;
 
+        # The scopes a permissions key grants, as {scope: access}, from the
+        # key at line index $k of lines $l, indented $ki. The shorthand
+        # read-all or write-all becomes {"*": "read-all"} or {"*": "write-all"},
+        # and a flow mapping on the line of the key itself is read as written.
+        def perm_block($l; $k; $ki):
+            ($l[$k] | capture("^[ \\t]*permissions[ \\t]*:[ \\t]*(?<v>.*)$").v | sub("[ \\t]+$"; "")) as $v
+            | def pair: capture("^[ \\t]*(?<k>[a-z-]+)[ \\t]*:[ \\t]*[\"\\x27]?(?<a>[a-z-]+)") | {(.k): .a};
+            if ($v | test("^[\"\\x27]?(read|write)-all")) then {"*": ($v | capture("(?<a>(read|write)-all)").a)}
+            elif ($v | startswith("{")) then
+              [$v | ltrimstr("{") | rtrimstr("}") | split(",")[] | pair?] | add // {}
+            else
+              ([range($k + 1; $l | length) | select(($l[.] | test("^[ \\t]*$")) | not)]) as $after
+              | ([$after[] | select(($l[.] | indent) <= $ki)] | first // ($l | length)) as $end
+              | [$after[] | select(. < $end) | $l[.] | pair?] | add // {}
+            end;
+
+        # The workflow-level and calling-job permissions blocks of the caller, from
+        # caller text $tc with comments dropped. Each is null when absent.
+        def caller_perms($tc):
+            ($tc | split("\n")) as $l
+            | ([range(0; $l | length) | select($l[.] | test("^permissions[ \\t]*:"))] | first) as $w
+            | calling_job($tc) as $job
+            | (if $job == null then null else job_key($job; "permissions") end) as $jk
+            | {workflow: (if $w == null then null else perm_block($l; $w; 0) end),
+               job: (if $jk == null then null else perm_block($l; $jk; $job.ui) end)};
+
+        # Whether permissions block $b grants $scope at $access or more.
+        def grants($b; $scope; $access):
+            $b != null and (
+              ($b["*"] // "") == "write-all"
+              or (($b["*"] // "") == "read-all" and $access == "read")
+              or ($b[$scope] // "") == $access
+              or (($b[$scope] // "") == "write" and $access == "read"));
+
         def caller_info($n):
             ($n.caller.text // "") as $t
             | if ($n.caller == null) then {present: false}
@@ -1621,13 +1745,22 @@ assemble() {
                 | {v: input_value($tc; "review-users")} as $rusers
                 | ($t | test("(^|\\n)\\s*schedule\\s*:")) as $has_schedule
                 # Both the workflow-level and job-level blocks must carry
-                # every permission, so each must appear at least twice. The
-                # workflow has not requested security-events since v1.7, so a
-                # caller may keep or drop it.
-                | (["pull-requests: write", "contents: write", "statuses: write"]
-                   | map(select(. as $p
-                                | ($p | sub(": "; "\\s*:\\s*")) as $re
-                                | [$t | match($re; "g")] | length < 2))) as $missing_perms
+                # every permission. From v1.11 the workflow has no block of
+                # its own, so the jobs get exactly what the caller grants.
+                | caller_perms($tc) as $perms
+                | (["pull-requests", "contents", "statuses"]
+                   | map(select(. as $p | (grants($perms.workflow; $p; "write") and grants($perms.job; $p; "write")) | not)
+                         | "\(.): write")) as $missing_perms
+                # Scopes beyond what the workflow uses. It inherits them all.
+                # A leftover security-events: read from a v1.6 caller is
+                # harmless, and vulnerability-alerts is judged by host below.
+                | ([[$perms.workflow, $perms.job][] | select(. != null) | to_entries[]
+                    | select(.value != "none")
+                    | select((.key | IN("pull-requests", "contents", "statuses", "vulnerability-alerts")) | not)
+                    | select((.key == "security-events" and .value == "read") | not)
+                    | if .key == "*" then .value else "\(.key): \(.value)" end]
+                   | unique) as $extra_perms
+                | ([$perms.workflow, $perms.job] | map(select(. != null) | has("vulnerability-alerts")) | any) as $names_alerts
                 | {
                     present: true,
                     shape: $shape,
@@ -1659,7 +1792,9 @@ assemble() {
                     review_users: ($rusers.v // null),
                     permissions: {
                       complete: ($missing_perms | length == 0),
-                      missing: $missing_perms
+                      missing: $missing_perms,
+                      extra: $extra_perms,
+                      names_vulnerability_alerts: $names_alerts
                     }
                   }
               end;
@@ -1846,7 +1981,8 @@ assemble() {
                          (if $c.merge_mode.invalid then "merge-mode \($c.merge_mode.mode) is neither unattended nor human-only, so preflight fails every run" else empty end),
                          (if ($c.triggers.schedule | not) and $c.merge_mode.mode == "unattended" then "merge-mode is unattended but there is no schedule trigger, so nothing merges" else empty end),
                          (if ($c.triggers.has_labeled | not) then "types: is missing `labeled`, so fast-track cannot work" else empty end),
-                         (if ($c.permissions.complete | not) then "\($c.permissions.missing | join(", ")) missing from the workflow-level or job-level permissions block" else empty end)
+                         (if ($c.permissions.complete | not) then "\($c.permissions.missing | join(", ")) missing from the workflow-level or job-level permissions block" else empty end),
+                         (if $host != "github.com" and $c.permissions.names_vulnerability_alerts then "names vulnerability-alerts, which \($host) does not support, so the caller will not parse; pass the GitHub App instead" else empty end)
                        ]) as $problems
                       | if ($problems | length) == 0 then
                           check("pass"; "pinned \($c.ref) \(if $c.version_comment then "(# \($c.version_comment))" else "" end)"; "graphql")
@@ -1948,6 +2084,13 @@ assemble() {
                         and (egress_allows($n.caller.text; "public-api.wordpress.com") | not))
                   | {id: "telemetry_unreachable", severity: "low",
                      detail: "the caller passes telemetry-token but does not list public-api.wordpress.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
+                # The workflow has no permissions block from v1.11, so every
+                # scope the caller grants reaches its jobs. A risk, since the
+                # workflow still works.
+                (select($caller.present == true and $caller.shape == "recognized"
+                        and (($caller.permissions.extra // []) | length) > 0)
+                  | {id: "extra_permissions", severity: "low",
+                     detail: "the caller grants \($caller.permissions.extra | join(", ")), which the workflow does not use; it has no permissions block of its own, so its jobs get them too"}),
                 # review-team and review-users are the only inputs that
                 # mention a person when a PR needs one. Without either, the
                 # review comment, and the ready comment in human-only mode,

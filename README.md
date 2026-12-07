@@ -35,6 +35,8 @@ In `human-only` mode, one scheduled comment after checks settle replaces the imm
 
 ### 1. Create the caller workflow in your repo
 
+On github.com:
+
 ```yaml
 # .github/workflows/dependabot-auto-merge.yml
 name: Dependabot auto-merge
@@ -50,15 +52,78 @@ permissions:
     pull-requests: write
     contents: write
     statuses: write
+    vulnerability-alerts: read
 
-# github.a8c.com only. SecEx runners read egress rules from this file, not from
-# the workflow it calls. github.com ignores it.
+jobs:
+    dependabot-auto-merge:
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.11
+        permissions:
+            pull-requests: write
+            contents: write
+            statuses: write
+            vulnerability-alerts: read
+        with:
+            event-name: ${{ github.event_name }}
+        secrets:
+            telemetry-endpoint: ${{ secrets.DEPENDABOT_TELEMETRY_ENDPOINT }}
+            telemetry-token: ${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}
+```
+
+From v1.11, `vulnerability-alerts: read` lets the workflow's `GITHUB_TOKEN` read Dependabot alerts, so a github.com caller needs no GitHub App and no token secret. Grant it in both blocks. The workflow has no permissions block of its own, so its jobs get exactly what this caller grants, and nothing it leaves out. Grant only the scopes above. The [readiness audit](#auditing-readiness-across-an-organisation) reports any others as a risk.
+
+Pin to the commit SHA a release tag points at, with the tag in a trailing comment — the same way this repo pins third-party actions. Tags name releases; they are not pinning targets, and none of them float. Resolve the SHA with:
+
+```bash
+gh api repos/Automattic/dependabot-auto-merge-action/commits/v1.11 --jq .sha
+```
+
+On GitHub Enterprise Server, set `GH_HOST` first, for example `export GH_HOST=github.a8c.com`. Every `gh` command in this README then talks to that host.
+
+That's it. All inputs have defaults that match the original P2 configuration, so no extra config is needed unless you want to customize behaviour.
+
+Callers pinned at v1.6 or earlier: the `security-fast-track` label no longer enables auto-merge. Enable auto-merge on the PR instead, with the button or `gh pr merge --auto`. Add `auto_merge_enabled` to `types` when you re-pin, so the audit comment posts on that event rather than on the PR's next push.
+
+#### Upgrading a github.com caller to v1.11
+
+Add `vulnerability-alerts: read` to both permissions blocks and re-pin. A caller that passes the GitHub App secrets or a `token` secret keeps working, and the workflow still uses them ahead of `GITHUB_TOKEN`. A caller that re-pins without the grant and passes neither still starts, but Gate 1 cannot read alerts, so every security PR it cannot match from PR metadata goes to review.
+
+actionlint 1.7.12 and earlier report `vulnerability-alerts` as an unknown permission scope. If your repo runs actionlint, ignore that one error for this file in `.github/actionlint.yaml`:
+
+```yaml
+paths:
+    .github/workflows/dependabot-auto-merge.yml:
+        ignore:
+            - 'unknown permission scope "vulnerability-alerts"'
+```
+
+#### On github.a8c.com
+
+GitHub Enterprise Server does not support `vulnerability-alerts`, and fails to parse any workflow that names it, so a caller there passes a GitHub App instead:
+
+```yaml
+# .github/workflows/dependabot-auto-merge.yml on github.a8c.com
+name: Dependabot auto-merge
+
+on:
+    pull_request_target:
+        types: [opened, synchronize, reopened, labeled, auto_merge_enabled]
+    schedule:
+        - cron: '0 9 * * *'
+        # For human-only, use '0 */4 * * *' to notify reviewers every four hours.
+
+permissions:
+    pull-requests: write
+    contents: write
+    statuses: write
+
+# SecEx runners read egress rules from this file, not from the workflow it
+# calls.
 env:
     SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'
 
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.10
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.11
         permissions:
             pull-requests: write
             contents: write
@@ -72,23 +137,7 @@ jobs:
             telemetry-token: ${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}
 ```
 
-`GITHUB_TOKEN` cannot read Dependabot alerts, so pass a GitHub App that can. The workflow mints a short-lived token from it on each run. See [When the token cannot read Dependabot alerts](#when-the-token-cannot-read-dependabot-alerts) for the App's setup, and for the `token` secret, which still works.
-
-Pin to the commit SHA a release tag points at, with the tag in a trailing comment — the same way this repo pins third-party actions. Tags name releases; they are not pinning targets, and none of them float. Resolve the SHA with:
-
-```bash
-gh api repos/Automattic/dependabot-auto-merge-action/commits/v1.10 --jq .sha
-```
-
-On GitHub Enterprise Server, set `GH_HOST` first, for example `export GH_HOST=github.a8c.com`. Every `gh` command in this README then talks to that host.
-
-That's it. All inputs have defaults that match the original P2 configuration, so no extra config is needed unless you want to customize behaviour.
-
-Callers pinned at v1.6 or earlier: the `security-fast-track` label no longer enables auto-merge. Enable auto-merge on the PR instead, with the button or `gh pr merge --auto`. Add `auto_merge_enabled` to `types` when you re-pin, so the audit comment posts on that event rather than on the PR's next push.
-
-#### On github.a8c.com
-
-The same caller works unchanged. A `uses:` line resolves on the host the caller runs on, so a repo on github.a8c.com gets github.a8c.com's copy of this workflow, and a release carries the same commit SHA on both hosts. There, every job runs on the SecEx runner `[self-hosted, secex, gha-runner-2cpu-4gb]`. Pass `runner` to pick another.
+The workflow mints a short-lived token from the App on each run. See [When the token cannot read Dependabot alerts](#when-the-token-cannot-read-dependabot-alerts) for the App's setup, and for the `token` secret, which still works. A `uses:` line resolves on the host the caller runs on, so a repo on github.a8c.com gets github.a8c.com's copy of this workflow, and a release carries the same commit SHA on both hosts. There, every job runs on the SecEx runner `[self-hosted, secex, gha-runner-2cpu-4gb]`. Pass `runner` to pick another.
 
 ### 2. Bootstrap the repo prerequisites
 
@@ -258,12 +307,12 @@ The audit reads each repository's caller from `.github/workflows/dependabot-auto
 4. Dependabot vulnerability alerts are enabled.
 5. Dependabot security updates are enabled and not paused. Only an admin token can read this setting. Any other token gets a 404 whether it is on or off, so the check reports `unknown` rather than `fail`.
 6. `.github/dependabot.yml` exists. A `.github/dependabot.yaml` is a failure, because Dependabot only reads `.yml`.
-7. The caller workflow is present and well formed: a `pull_request_target` trigger, a `schedule` trigger unless the repository is `human-only`, a `merge-mode` the workflow accepts, `labeled` in `types`, a commit SHA rather than a tag, and `pull-requests: write`, `contents: write` and `statuses: write` in both the workflow-level and job-level blocks. A leftover `security-events: read` is allowed but not needed.
+7. The caller workflow is present and well formed: a `pull_request_target` trigger, a `schedule` trigger unless the repository is `human-only`, a `merge-mode` the workflow accepts, `labeled` in `types`, a commit SHA rather than a tag, and `pull-requests: write`, `contents: write` and `statuses: write` in both the workflow-level and job-level blocks. A leftover `security-events: read` is allowed but not needed. On GitHub Enterprise Server, a caller that names `vulnerability-alerts` fails, since that host cannot parse it.
 8. The repo allows the merge method the workflow will use: the caller's `merge-method`, or squash when it passes none. For a repo that has not adopted yet, `--merge-method` sets the method to check. Nothing else catches this, and a repo with squash disabled passes preflight and then fails at `gh pr merge --squash`.
 9. Classic branch protection does not restrict who can push to the default branch, or allows the GitHub Actions app when it does.
-10. A credential that can read Dependabot alerts reaches the repo as an Actions secret, at repo or organisation level. For a caller, that is the App secrets or the token it passes. A repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
+10. The workflow can read Dependabot alerts. On github.com, a caller that grants `vulnerability-alerts: read` in both permissions blocks passes, and so does a repo that has not adopted yet, since the README caller grants it. Otherwise a credential must reach the repo as an Actions secret, at repo or organisation level: the App secrets or the token the caller passes. On GitHub Enterprise Server, a repo that has not adopted yet passes with `DEPENDABOT_APP_CLIENT_ID` and `DEPENDABOT_APP_PRIVATE_KEY`, or with the token named by `--alerts-token-secret`. One App secret without the other fails.
 
-It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, or passes `telemetry-token` without listing `public-api.wordpress.com`, a caller with neither `review-team` nor `review-users`, and a `human-only` caller with no `schedule` trigger, which never mentions reviewers (high severity, `failing_pr_notice_off`).
+It also reports risks, which never change a verdict: a strict required-status-checks policy, an approval rule a bot PR can never satisfy, a ruleset that is not in `ACTIVE` mode, a ruleset that restricts updates to the default branch (its bypass list needs an admin token to read), label colour drift, "alerts enabled but none ever raised", which is what a stub or unresolvable lockfile looks like from outside, on github.a8c.com, a caller whose `SECEX_EGRESS_RULES` does not list `dependabot-badges.githubapp.com`, or passes `telemetry-token` without listing `public-api.wordpress.com`, a caller that grants scopes the workflow does not use, which its jobs inherit (`extra_permissions`), a caller with neither `review-team` nor `review-users`, and a `human-only` caller with no `schedule` trigger, which never mentions reviewers (high severity, `failing_pr_notice_off`).
 
 For a repository with open Dependabot PRs, the audit reads the checks on each one and lists those failing a required check under `dependabot_prs.failing`, with the open alerts each PR would fix. An alert counts when Dependabot linked it to the PR, or when the PR's title or body says it updates the alert's package, since a grouped version update fixes alerts without being linked to them. `dependabot_prs.by_check` groups the PRs by failing check. The same check failing on every PR points at the repository rather than any one dependency. When the default branch names no required check, every failing check counts and `required_known` is false. The audit reads the first 50 PRs and the first 100 open alerts, and `complete` is false when there are more. Any such PR is reported as the `dependabot_prs_failing` risk, `high` when it would fix a high or critical alert.
 
@@ -317,9 +366,9 @@ A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missin
 
 | Secret | Required | Description |
 |--------|----------|-------------|
-| `app-client-id` | No | Client ID of a GitHub App with **Dependabot alerts: Read**. With `app-private-key`, the Gate 1 alerts lookup mints a token from the App, scoped to the calling repository, and uses it ahead of `token`. Pass it from an Actions secret. From v1.8. |
+| `app-client-id` | No | Client ID of a GitHub App with **Dependabot alerts: Read**, which GitHub Enterprise Server callers need. With `app-private-key`, the Gate 1 alerts lookup mints a token from the App, scoped to the calling repository, and uses it ahead of `token`. Pass it from an Actions secret. From v1.8. |
 | `app-private-key` | No | Private key of that App. Pass it from an Actions secret. From v1.8. |
-| `token` | No | Token used to read Dependabot alerts, by the Gate 1 alerts lookup, when no App is passed. `GITHUB_TOKEN` cannot read Dependabot alerts here, so any repository with indirect dependencies needs the App or this secret. A fine-grained token needs **Dependabot alerts: Read** only. Falls back to `GITHUB_TOKEN` when not passed. |
+| `token` | No | Token used to read Dependabot alerts, by the Gate 1 alerts lookup, when no App is passed. A fine-grained token needs **Dependabot alerts: Read** only. Falls back to `GITHUB_TOKEN` when not passed, which reads alerts on github.com when the caller grants `vulnerability-alerts: read`, and cannot read them on GitHub Enterprise Server. |
 | `telemetry-endpoint` | No | URL each telemetry event is sent to. With `telemetry-token`. Without both, events go to the job log and summary only. Pass it from an organisation Actions secret. From v1.10. |
 | `telemetry-token` | No | Token for `telemetry-endpoint`, sent in the `X-Dependabot-Auto-Merge-Token` header. Pass it from an organisation Actions secret. From v1.10. |
 
@@ -379,18 +428,19 @@ The calling job must declare:
 
 ```yaml
 permissions:
-    pull-requests: write   # label and comment on PRs, read auto-merge state
-    contents: write        # merge PRs
-    statuses: write        # record and read eligibility evidence
+    pull-requests: write        # label and comment on PRs, read auto-merge state
+    contents: write             # merge PRs
+    statuses: write             # record and read eligibility evidence
+    vulnerability-alerts: read  # github.com only: read Dependabot alerts with GITHUB_TOKEN
 ```
 
-These are the minimum required. The fast-track check reads the PR's auto-merge state through the pulls API, which `pull-requests` covers. If your repo uses a restrictive default permissions policy, set them explicitly on the job as shown in the usage example above.
+These are the minimum required. Leave out `vulnerability-alerts` on GitHub Enterprise Server, which fails to parse it. From v1.11 the workflow has no permissions block of its own, so its jobs get every scope the caller grants. Grant no more than these. The fast-track check reads the PR's auto-merge state through the pulls API, which `pull-requests` covers. If your repo uses a restrictive default permissions policy, set them explicitly on the job as shown in the usage example above.
 
 **`statuses: write` is a breaking change for callers pinned at v1.6 or earlier.** Add it to both `permissions` blocks when you re-pin. A caller that still grants `security-events: read` can keep it, since the workflow no longer requests it. Without `statuses: write` GitHub refuses to start the reusable workflow, because a called workflow cannot hold a permission its caller did not grant. The workflow writes a `dependabot-auto-merge/eligibility` commit status when a PR passes the gates, and the scheduled merge will not act on a PR without one. See [How it works](#scheduled-merge-job-triggers-on-schedule) for why a label is not enough.
 
 ### When the token cannot read Dependabot alerts
 
-The workflow's `GITHUB_TOKEN` cannot read Dependabot alerts. Without an App or a `token` secret, the alerts API returns a 403 and the Gate 1 step fails the job with `Resource not accessible by integration`. Pass a GitHub App, or a token, that can read them.
+On github.com, the workflow's `GITHUB_TOKEN` reads Dependabot alerts when the caller grants `vulnerability-alerts: read`, as in [step 1](#1-create-the-caller-workflow-in-your-repo). On GitHub Enterprise Server it cannot. Without the grant, an App or a `token` secret, the alerts API returns a 403 and the Gate 1 step fails the job with `Resource not accessible by integration`. Pass a GitHub App, or a token, that can read them.
 
 If the lookup succeeds but the later Dependabot alerts API call fails, what happens depends on why the API was called:
 
@@ -399,7 +449,7 @@ If the lookup succeeds but the later Dependabot alerts API call fails, what happ
 
 #### A GitHub App (from v1.8)
 
-The caller in [step 1](#1-create-the-caller-workflow-in-your-repo) passes an App's client ID and private key. Just before the alerts lookup, the workflow mints a token from them with `actions/create-github-app-token`. The token reads Dependabot alerts in the calling repository only and expires within the hour. The caller cannot mint the token itself and pass it in, because a job that calls a reusable workflow has no steps, and GitHub drops job outputs that hold secrets.
+The [github.a8c.com caller](#on-githuba8ccom) passes an App's client ID and private key. A github.com caller can pass one too, and the workflow uses it ahead of `GITHUB_TOKEN`. Just before the alerts lookup, the workflow mints a token from them with `actions/create-github-app-token`. The token reads Dependabot alerts in the calling repository only and expires within the hour. The caller cannot mint the token itself and pass it in, because a job that calls a reusable workflow has no steps, and GitHub drops job outputs that hold secrets.
 
 1. Create a GitHub App owned by the organisation, with one repository permission, **Dependabot alerts: Read**, and no webhook.
 2. Install it on the organisation, on all repositories or on the ones that call this workflow.
@@ -414,7 +464,7 @@ A PAT, or a fine-grained token with **Dependabot alerts: Read** on the target re
 ```yaml
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.10
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.11
         permissions:
             pull-requests: write
             contents: write
@@ -433,7 +483,9 @@ Store it as a repository or organisation secret named `DEPENDABOT_ALERTS_TOKEN` 
 
 - **App secrets.** Each one must exist as an Actions secret, at repo or organisation level. A caller that passes only one of the two fails.
 - **Token.** It confirms an Actions secret by that name exists, at repo or organisation level.
-- **Neither.** The check fails, because the workflow then falls back to `GITHUB_TOKEN`.
+- **Neither.** The workflow falls back to `GITHUB_TOKEN`. On github.com the check passes when the caller grants `vulnerability-alerts: read` in both permissions blocks, and fails otherwise. On GitHub Enterprise Server it fails.
+
+On github.com a secret that does not exist reaches the workflow empty, so the grant still lets `GITHUB_TOKEN` read alerts, and the check passes.
 
 Values are never readable, only names, and listing repository secrets needs admin, so without it the check reports `unknown` rather than a failure.
 
@@ -584,7 +636,7 @@ To check an event against the contract, copy it from the log into a file as `{"n
 - The scheduled merge trusts a commit status on the PR's current head, not its labels. Triage users can change labels but cannot write statuses.
 - The scheduled merge never enables auto-merge, and it refuses a head commit that was not the one evaluated.
 - The `pull_request_target` trigger gives the workflow write access to the base repo; acting on trusted bot authors only is the standard mitigation.
-- The workflow requests no Dependabot alerts permission. The Gate 1 alerts lookup reads them with a token minted from the caller's GitHub App, or with `secrets.token`.
+- The workflow has no permissions block, so its jobs hold exactly what the caller grants. The Gate 1 alerts lookup and the failing-PR notice read alerts with a token minted from the caller's GitHub App, with `secrets.token`, or with `GITHUB_TOKEN` when a github.com caller grants `vulnerability-alerts: read`.
 - The minted App token is scoped to the calling repository and to Dependabot alerts read, expires within the hour, and reaches only the alerts lookup. The App's private key reaches only the pinned `actions/create-github-app-token` step.
 - The `token` secret reaches only the workflow's own `gh` calls, not `dependabot/fetch-metadata`, which gets `GITHUB_TOKEN`. Scope it to Dependabot alerts, read only.
 
