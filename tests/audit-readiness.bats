@@ -1155,6 +1155,25 @@ GRANT_BOTH='gsub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)vulner
     [[ "$(rec .checks.alerts_token.detail)" == *"job"* ]]
 }
 
+# A called workflow runs with the calling job's permissions block, so a grant
+# there is enough without one at workflow level.
+@test "on github.com a grant in the calling job's block only passes" {
+    repo_set ".caller.text |= ($GRANT_BOTH | sub(\"\\n  vulnerability-alerts: read\\n\"; \"\\n\"))"
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+}
+
+# With no permissions block of its own, the job takes the workflow-level one.
+@test "on github.com a workflow-level grant passes when the job has no permissions block" {
+    repo_set ".caller.text |= ($GRANT_BOTH | sub(\"    permissions:\\n(      [^\\n]*\\n)+\"; \"\"))"
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+}
+
 @test "on github.com a caller with no grant and no secrets fails and names the grant" {
     repo_set '.caller.text |= gsub("\n *secrets:\n *token: [^\n]*"; "")'
     secrets_fixture ""
@@ -1438,7 +1457,7 @@ WITH_TELEMETRY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,
     run_audit
     [ "$(rec .checks.alerts_token.status)" = "fail" ]
     [ "$(rec '.blockers | index("alerts_token") != null')" = "true" ]
-    [[ "$(rec .checks.alerts_token.detail)" == *"only if the caller grants vulnerability-alerts: read"* ]]
+    [[ "$(rec .checks.alerts_token.detail)" == *"only if the calling job is granted vulnerability-alerts: read"* ]]
 }
 
 @test "an organisation secret satisfies the alerts token check" {

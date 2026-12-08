@@ -512,11 +512,13 @@ caller_secret() {
         }'
 }
 
-# Where the caller grants vulnerability-alerts: read. Prints "both", "workflow",
-# "job" or "none", or "?" when the job that calls dependabot-auto-merge.yml
-# cannot be found. The workflow-level block is the top-level permissions key,
-# and the job-level block is that key directly under the calling job, found as
-# caller_secret finds it. read-all and write-all grant it too. Comments are
+# Whether the job that calls dependabot-auto-merge.yml grants
+# vulnerability-alerts: read. A called workflow runs with the calling job's
+# permissions block, or with the top-level block when the job has none.
+# Prints "grants"; "workflow" when only the top-level block grants it and the
+# job's own block drops it; "none"; or "?" when the calling job cannot be
+# found. The job-level block is the permissions key directly under the
+# calling job, found as caller_secret finds it. read-all and write-all grant it too. Comments are
 # skipped, and a flow mapping on the line of the key itself is read as written.
 caller_grants_alerts() {
     awk '
@@ -554,9 +556,9 @@ caller_grants_alerts() {
                 ii = indent(line[i])
                 if (ii <= ji) break
                 if (ci < 0) ci = ii
-                if (ii == ci && line[i] ~ /^[ ]*permissions[ ]*:/) { b = block(i, ci); break }
+                if (ii == ci && line[i] ~ /^[ ]*permissions[ ]*:/) { hb = 1; b = block(i, ci); break }
             }
-            print (w && b) ? "both" : w ? "workflow" : b ? "job" : "none"
+            print (hb ? b : w) ? "grants" : w ? "workflow" : "none"
         }'
 }
 
@@ -1434,15 +1436,12 @@ probe_repo() {
     elif [[ -z $want_secret && $HOST == github.com ]]; then
         grant=$(caller_grants_alerts <<<"$caller_text")
         case $grant in
-            both)
+            grants)
                 token_status=pass
                 token_detail="the caller grants vulnerability-alerts: read, so GITHUB_TOKEN reads the Dependabot alerts" ;;
             workflow)
                 token_status=fail
-                token_detail="the caller grants vulnerability-alerts: read at workflow level but not in the calling job's permissions block, so GITHUB_TOKEN cannot read the Dependabot alerts API" ;;
-            job)
-                token_status=fail
-                token_detail="the caller grants vulnerability-alerts: read in the calling job but not in the workflow-level permissions block, so GITHUB_TOKEN cannot read the Dependabot alerts API" ;;
+                token_detail="the caller grants vulnerability-alerts: read at workflow level, but the calling job's own permissions block leaves it out, so GITHUB_TOKEN cannot read the Dependabot alerts API; add it to the job's block" ;;
             none)
                 token_status=fail
                 token_detail="the caller passes no GitHub App or token secret and does not grant vulnerability-alerts: read, so GITHUB_TOKEN cannot read the Dependabot alerts API; add vulnerability-alerts: read to both permissions blocks" ;;
@@ -1466,11 +1465,11 @@ probe_repo() {
     # nothing, so either way it falls back to GITHUB_TOKEN. On github.com that
     # still reads alerts when the caller grants vulnerability-alerts: read.
     if [[ -n $caller_text && $token_status == fail && $HOST == github.com && -n $want_secret ]]; then
-        if [[ $(caller_grants_alerts <<<"$caller_text") == both ]]; then
+        if [[ $(caller_grants_alerts <<<"$caller_text") == grants ]]; then
             token_status=pass
             token_detail="$token_detail, but the caller grants vulnerability-alerts: read, so the workflow falls back to GITHUB_TOKEN, which reads the Dependabot alerts"
         else
-            token_detail="$token_detail; the workflow falls back to GITHUB_TOKEN, which reads alerts only if the caller grants vulnerability-alerts: read in both permissions blocks"
+            token_detail="$token_detail; the workflow falls back to GITHUB_TOKEN, which reads alerts only if the calling job is granted vulnerability-alerts: read"
         fi
     fi
 
