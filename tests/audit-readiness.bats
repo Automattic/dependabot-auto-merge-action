@@ -1086,27 +1086,148 @@ with_input() {
     [[ "$(rec .checks.caller_workflow.detail)" == *"permissions"* ]]
 }
 
-# The README's caller is what people copy, so the audit must pass it as
-# written: the workflow shape and the secrets it names. The secrets exist
-# where the README says to put them, as organisation Actions secrets.
-@test "the caller from the README passes as written" {
+# The README's callers are what people copy, so the audit must pass them as
+# written: the workflow shape and the secrets they name. The github.com
+# caller grants vulnerability-alerts: read and needs no alerts secret.
+@test "the github.com caller from the README passes as written, with no secrets" {
     local readme_caller
     readme_caller=$(awk '/^# \.github\/workflows\/dependabot-auto-merge\.yml$/{on=1} on&&/^```$/{exit} on' "$REPO_ROOT/README.md" \
         | sed 's/@<sha>/@8143c95d871e96dc12cb448aa1dde9c2abae694e/')
     [[ $readme_caller == *"statuses: write"* ]]
-    [[ $readme_caller == *"app-client-id: \${{ secrets.DEPENDABOT_APP_CLIENT_ID }}"* ]]
-    [[ $readme_caller == *"app-private-key: \${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}"* ]]
+    [ "$(grep -c '^ *vulnerability-alerts: read$' <<<"$readme_caller")" -eq 2 ]
+    [[ $readme_caller != *"app-client-id"* ]]
+    [[ $readme_caller == *"telemetry-token: \${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}"* ]]
     repo_set ".caller.text = $(jq -n --arg t "$readme_caller" '$t')"
     secrets_fixture ""
-    org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
+    org_secrets_fixture ""
     run_audit
     [ "$(rec .checks.caller_workflow.status)" = "pass" ]
     [ "$(rec .checks.alerts_token.status)" = "pass" ]
+    [[ "$(rec .checks.alerts_token.detail)" == *"GITHUB_TOKEN"* ]]
+    [ "$(rec '.risks | map(.id) | index("extra_permissions")')" = "null" ]
+    [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
+}
+
+# The github.a8c.com caller passes the App, from organisation Actions
+# secrets, where the README says to put them.
+@test "the github.a8c.com caller from the README passes as written" {
+    local readme_caller
+    readme_caller=$(awk '/^# \.github\/workflows\/dependabot-auto-merge\.yml on github\.a8c\.com$/{on=1} on&&/^```$/{exit} on' "$REPO_ROOT/README.md" \
+        | sed 's/@<sha>/@8143c95d871e96dc12cb448aa1dde9c2abae694e/')
+    [[ $readme_caller == *"statuses: write"* ]]
+    [[ $readme_caller != *"vulnerability-alerts"* ]]
+    [[ $readme_caller == *"app-client-id: \${{ secrets.DEPENDABOT_APP_CLIENT_ID }}"* ]]
+    [[ $readme_caller == *"app-private-key: \${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}"* ]]
     [[ $readme_caller == *"telemetry-token: \${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}"* ]]
+    repo_set ".caller.text = $(jq -n --arg t "$readme_caller" '$t')"
+    secrets_fixture ""
+    org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
     GH_HOST=github.a8c.com run_audit
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+    [ "$(rec '.risks | map(.id) | index("extra_permissions")')" = "null" ]
     [ "$(rec '.risks | map(.id) | index("compat_score_unreachable")')" = "null" ]
     [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
     [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
+}
+
+# --- vulnerability-alerts grant (QAO-969) ---------------------------------------
+
+# good_caller with vulnerability-alerts: read in both blocks and no secrets.
+GRANT_BOTH='gsub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)vulnerability-alerts: read\n") | sub("\n *secrets:\n *token: [^\n]*"; "")'
+
+@test "on github.com a caller granting vulnerability-alerts: read in both blocks passes with no secrets" {
+    repo_set ".caller.text |= ($GRANT_BOTH)"
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [ "$(rec '.blockers | index("alerts_token")')" = "null" ]
+}
+
+@test "on github.com a grant in the workflow block only fails and names the job block" {
+    repo_set ".caller.text |= ($GRANT_BOTH | sub(\"      vulnerability-alerts: read\\n\"; \"\"))"
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "fail" ]
+    [[ "$(rec .checks.alerts_token.detail)" == *"job"* ]]
+}
+
+# A called workflow runs with the calling job's permissions block, so a grant
+# there is enough without one at workflow level.
+@test "on github.com a grant in the calling job's block only passes" {
+    repo_set ".caller.text |= ($GRANT_BOTH | sub(\"\\n  vulnerability-alerts: read\\n\"; \"\\n\"))"
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+}
+
+# With no permissions block of its own, the job takes the workflow-level one.
+@test "on github.com a workflow-level grant passes when the job has no permissions block" {
+    repo_set ".caller.text |= ($GRANT_BOTH | sub(\"    permissions:\\n(      [^\\n]*\\n)+\"; \"\"))"
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+}
+
+@test "on github.com a caller with no grant and no secrets fails and names the grant" {
+    repo_set '.caller.text |= gsub("\n *secrets:\n *token: [^\n]*"; "")'
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "fail" ]
+    [[ "$(rec .checks.alerts_token.detail)" == *"vulnerability-alerts: read"* ]]
+}
+
+@test "on GitHub Enterprise Server a caller naming vulnerability-alerts fails the caller check" {
+    repo_set ".caller.text |= ($GRANT_BOTH)"
+    org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec .checks.caller_workflow.status)" = "fail" ]
+    [[ "$(rec .checks.caller_workflow.detail)" == *"vulnerability-alerts"* ]]
+}
+
+@test "on github.com a repo not adopted yet passes with no secrets" {
+    repo_set '.caller = null'
+    secrets_fixture ""
+    org_secrets_fixture ""
+    run_audit
+    [ "$(rec .checks.alerts_token.status)" = "pass" ]
+}
+
+@test "on GitHub Enterprise Server a repo not adopted yet fails with no secrets" {
+    repo_set '.caller = null'
+    secrets_fixture ""
+    org_secrets_fixture ""
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec .checks.alerts_token.status)" = "fail" ]
+}
+
+@test "a caller granting a scope the workflow does not use is a risk, not a blocker" {
+    repo_set '.caller.text |= sub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)issues: write\n")'
+    run_audit
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [ "$(rec '.risks | map(select(.id == "extra_permissions")) | .[0].detail')" != "null" ]
+    [[ "$(rec '.risks | map(select(.id == "extra_permissions")) | .[0].detail')" == *"issues: write"* ]]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "a caller granting write-all is a risk" {
+    repo_set '.caller.text |= sub("\npermissions:\n(  [^\n]*\n)+"; "\npermissions: write-all\n")'
+    run_audit
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
+    [[ "$(rec '.risks | map(select(.id == "extra_permissions")) | .[0].detail')" == *"write-all"* ]]
+}
+
+@test "a leftover security-events: read is no risk" {
+    repo_set
+    run_audit
+    [[ "$(rec .caller.permissions | tostring)" != "null" ]]
+    [ "$(rec '.risks | map(.id) | index("extra_permissions")')" = "null" ]
 }
 
 # --- SecEx egress for telemetry -------------------------------------------------
@@ -1321,13 +1442,22 @@ WITH_TELEMETRY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,
     [ "$(rec .checks.alerts_token.secret)" = "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN" ]
 }
 
-@test "a missing alerts token blocks, because GITHUB_TOKEN cannot read that API" {
+@test "a missing alerts token blocks on GHES, because GITHUB_TOKEN cannot read that API there" {
+    repo_set
+    secrets_fixture "SOME_OTHER_SECRET"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(rec .checks.alerts_token.status)" = "fail" ]
+    [ "$(rec '.blockers | index("alerts_token") != null')" = "true" ]
+    [[ "$(rec .checks.alerts_token.detail)" == *"GITHUB_TOKEN cannot read"* ]]
+}
+
+@test "a missing alerts token blocks on github.com when the caller does not grant vulnerability-alerts" {
     repo_set
     secrets_fixture "SOME_OTHER_SECRET"
     run_audit
     [ "$(rec .checks.alerts_token.status)" = "fail" ]
     [ "$(rec '.blockers | index("alerts_token") != null')" = "true" ]
-    [[ "$(rec .checks.alerts_token.detail)" == *"GITHUB_TOKEN cannot read"* ]]
+    [[ "$(rec .checks.alerts_token.detail)" == *"only if the calling job is granted vulnerability-alerts: read"* ]]
 }
 
 @test "an organisation secret satisfies the alerts token check" {
@@ -1365,62 +1495,62 @@ WITH_TELEMETRY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,
     [ "$(rec .checks.alerts_token.secret)" = "MY_OWN_TOKEN" ]
 }
 
-@test "a repo not adopted yet is checked for the configured secret name" {
+@test "on GitHub Enterprise Server, a repo not adopted yet is checked for the configured secret name" {
     repo_set '.caller = null'
     secrets_fixture "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN"
-    run_audit
+    GH_HOST=github.a8c.com run_audit
     [ "$(rec .checks.alerts_token.secret)" = "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN" ]
     [ "$(rec .checks.alerts_token.status)" = "pass" ]
 }
 
-@test "a repo not adopted yet passes with the App secrets and no token" {
+@test "on GitHub Enterprise Server, a repo not adopted yet passes with the App secrets and no token" {
     # The README caller passes the App, so the org secrets p2 relies on are
     # enough before the caller exists.
     repo_set '.caller = null'
     secrets_fixture ""
     org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
-    run_audit
+    GH_HOST=github.a8c.com run_audit
     [ "$(rec .checks.alerts_token.status)" = "pass" ]
     [ "$(rec .checks.alerts_token.secret)" = "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY" ]
     [ "$(rec '.blockers | index("alerts_token")')" = "null" ]
 }
 
-@test "a repo not adopted yet with half an App fails and names the missing secret" {
+@test "on GitHub Enterprise Server, a repo not adopted yet with half an App fails and names the missing secret" {
     repo_set '.caller = null'
     secrets_fixture "DEPENDABOT_APP_CLIENT_ID,QUALITYOPS_DEPENDABOT_ALERTS_TOKEN"
-    run_audit
+    GH_HOST=github.a8c.com run_audit
     [ "$(rec .checks.alerts_token.status)" = "fail" ]
     grep -qF "no secret named 'DEPENDABOT_APP_PRIVATE_KEY'" <<<"$(rec .checks.alerts_token.detail)"
 }
 
-@test "a repo not adopted yet with only the App private key fails and names the client ID" {
+@test "on GitHub Enterprise Server, a repo not adopted yet with only the App private key fails and names the client ID" {
     repo_set '.caller = null'
     secrets_fixture "DEPENDABOT_APP_PRIVATE_KEY,QUALITYOPS_DEPENDABOT_ALERTS_TOKEN"
-    run_audit
+    GH_HOST=github.a8c.com run_audit
     [ "$(rec .checks.alerts_token.status)" = "fail" ]
     grep -qF "no secret named 'DEPENDABOT_APP_CLIENT_ID'" <<<"$(rec .checks.alerts_token.detail)"
 }
 
-@test "a repo not adopted yet reads each secret list once" {
+@test "on GitHub Enterprise Server, a repo not adopted yet reads each secret list once" {
     # Three names are checked, and an org-wide sweep with --no-cache pays for
     # every repeat.
     repo_set '.caller = null'
     secrets_fixture "SOMETHING_ELSE"
-    run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --format jsonl --no-cache
+    GH_HOST=github.a8c.com run "$SCRIPT" --repo acme/widgets --out-dir "$OUT" --format jsonl --no-cache
     [ "$status" -eq 0 ]
     [ "$(rec .checks.alerts_token.status)" = "fail" ]
     [ "$(log_count 'repos/acme/widgets/actions/secrets')" -eq 1 ]
     [ "$(log_count 'repos/acme/widgets/actions/organization-secrets')" -eq 1 ]
 }
 
-@test "a serial run reads each repository's own secret lists" {
+@test "on GitHub Enterprise Server, a serial run reads each repository's own secret lists" {
     # --jobs 1 probes every repo in one shell, so lists kept for one repo
     # must not answer for the next.
     repo_set_many '. * {nameWithOwner: "acme/one", caller: null}' \
                   '. * {nameWithOwner: "acme/two", caller: null}'
     secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY" acme/one
     secrets_fixture "" acme/two
-    run "$SCRIPT" --repo acme/one --repo acme/two --out-dir "$OUT" --format jsonl --jobs 1
+    GH_HOST=github.a8c.com run "$SCRIPT" --repo acme/one --repo acme/two --out-dir "$OUT" --format jsonl --jobs 1
     [ "$status" -eq 0 ]
     run jq -r '"\(.repo) \(.checks.alerts_token.status)"' "$OUT/repos.jsonl"
     grep -qx 'acme/one pass' <<<"$output"
@@ -1428,21 +1558,21 @@ WITH_TELEMETRY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,
     [ "$(log_count 'repos/acme/two/actions/secrets')" -eq 1 ]
 }
 
-@test "a repo not adopted yet with neither the App nor the token fails" {
+@test "on GitHub Enterprise Server, a repo not adopted yet with neither the App nor the token fails" {
     repo_set '.caller = null'
     secrets_fixture "SOMETHING_ELSE"
-    run_audit
+    GH_HOST=github.a8c.com run_audit
     [ "$(rec .checks.alerts_token.status)" = "fail" ]
     [ "$(rec '.blockers | index("alerts_token") != null')" = "true" ]
     grep -qF "DEPENDABOT_APP_CLIENT_ID" <<<"$(rec .checks.alerts_token.detail)"
     grep -qF "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN" <<<"$(rec .checks.alerts_token.detail)"
 }
 
-@test "a repo not adopted yet whose secrets cannot be listed is unknown" {
+@test "on GitHub Enterprise Server, a repo not adopted yet whose secrets cannot be listed is unknown" {
     repo_set '.caller = null'
     rm -f "$GH_STUB_DIR/GET_repos_acme_widgets_actions_secrets_per_page_100"
     fixture GET_repos_acme_widgets_actions_secrets_per_page_100.err <<<'gh: Not Found (HTTP 404)'
-    run_audit
+    GH_HOST=github.a8c.com run_audit
     [ "$(rec .checks.alerts_token.status)" = "unknown" ]
     [ "$(rec '.blockers | index("alerts_token")')" = "null" ]
 }
@@ -2204,7 +2334,7 @@ audit_readme_caller_with() {
     readme_caller=$(EX="$1" awk '{print} /^            event-name: /{n=split(ENVIRON["EX"], l, "\n"); for (i=1;i<=n;i++) {sub(/^ +/, "", l[i]); print "            " l[i]}}' <<<"$readme_caller")
     repo_set ".caller.text = $(jq -n --arg t "$readme_caller" '$t')"
     secrets_fixture ""
-    org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
+    org_secrets_fixture ""
     run_audit
 }
 

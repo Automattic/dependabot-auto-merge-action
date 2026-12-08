@@ -17,13 +17,13 @@ setup_file() {
 
 # --- permissions (QAO-767) --------------------------------------------------
 
-# Alerts are read with a token minted from the caller's App, or with
-# secrets.token, so the workflow requests no alerts permission. A called workflow cannot hold a permission its caller did not
-# grant, so requesting either scope would refuse to start some callers.
-@test "the workflow requests no Dependabot alerts permission" {
-    block=$(awk '/^permissions:/{p=1; next} p && /^[^ #]/{exit} p' "$WORKFLOW" | grep -v '^ *#')
-    ! grep -q 'vulnerability-alerts' <<<"$block"
-    ! grep -q 'security-events' <<<"$block"
+# The workflow has no permissions block, so its jobs take exactly what the
+# caller grants. A block would set every scope it leaves out to none, which
+# drops a github.com caller's vulnerability-alerts: read, and listing that
+# key would refuse to start every caller that does not grant it (QAO-969).
+@test "the workflow declares no permissions block" {
+    run grep -nE '^(permissions:|        permissions:)' "$WORKFLOW"
+    [ "$status" -eq 1 ]
 }
 
 # fetch-metadata's alert lookup is off, so it needs the token only to list
@@ -223,10 +223,6 @@ step_block() {
     grep -A4 '^ *id: scheduled-merge$' "$WORKFLOW" | grep -q '^ *shell: bash$'
 }
 
-@test "the workflow token can write commit statuses" {
-    grep -qx '    statuses: write' "$WORKFLOW"
-}
-
 # --- merge boundary (QAO-768) --------------------------------------------
 
 # Print the lines of job $1, from its key up to the next job's key.
@@ -264,12 +260,13 @@ job_block() {
     ! grep -E 'gh pr merge "' "$WORKFLOW" | grep -qE -- '--auto|--disable-auto'
 }
 
-# SecEx runners read egress rules from the caller, so the README caller must
-# carry the same value as this workflow, including the badges host.
-@test "the README caller carries the workflow's SECEX_EGRESS_RULES" {
+# SecEx runners read egress rules from the caller, so the README's
+# github.a8c.com caller must carry the same value as this workflow,
+# including the badges host.
+@test "the README's github.a8c.com caller carries the workflow's SECEX_EGRESS_RULES" {
     local want readme
     want=$(grep -E "^    SECEX_EGRESS_RULES:" "$REPO_ROOT/.github/workflows/dependabot-auto-merge.yml")
-    readme=$(awk '/^# \.github\/workflows\/dependabot-auto-merge\.yml$/{on=1} on&&/^```$/{exit} on' "$REPO_ROOT/README.md")
+    readme=$(awk '/^# \.github\/workflows\/dependabot-auto-merge\.yml on github\.a8c\.com$/{on=1} on&&/^```$/{exit} on' "$REPO_ROOT/README.md")
     [[ $want == *"dependabot-badges.githubapp.com"* ]]
     grep -qxF -- "$want" <<<"$readme"
     grep -qxF -- "$want" "$REPO_ROOT/.github/workflows/dependabot-auto-merge-self.yml"

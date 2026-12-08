@@ -4,7 +4,7 @@ on:
     workflow_call:
         secrets:
             app-client-id:
-                description: 'Client ID of a GitHub App with Dependabot alerts read. With app-private-key, the Gate 1 alerts lookup mints a token from the App, scoped to this repository, and uses it ahead of token. Pass it from an Actions secret. The caller runs on pull_request_target, which reads Actions secrets even when Dependabot triggers it.'
+                description: 'Client ID of a GitHub App with Dependabot alerts read, which GitHub Enterprise Server callers need. With app-private-key, the Gate 1 alerts lookup mints a token from the App, scoped to this repository, and uses it ahead of token. Pass it from an Actions secret. The caller runs on pull_request_target, which reads Actions secrets even when Dependabot triggers it.'
                 required: false
             app-private-key:
                 description: 'Private key of the GitHub App named by app-client-id. Pass it from an Actions secret.'
@@ -16,7 +16,7 @@ on:
                 description: 'Token for telemetry-endpoint, sent in the X-Dependabot-Auto-Merge-Token header. Pass it from an organisation Actions secret.'
                 required: false
             token:
-                description: 'Token that can read Dependabot alerts, used by the Gate 1 alerts lookup when no App is passed. GITHUB_TOKEN cannot read Dependabot alerts here, so any repository with indirect dependencies needs the App or this secret. A fine-grained token needs Dependabot alerts read only. Falls back to GITHUB_TOKEN when not passed.'
+                description: 'Token that can read Dependabot alerts, used by the Gate 1 alerts lookup when no App is passed. A fine-grained token needs Dependabot alerts read only. Falls back to GITHUB_TOKEN when not passed. On github.com GITHUB_TOKEN reads alerts when the caller grants vulnerability-alerts: read. On GitHub Enterprise Server it cannot, so a repository with indirect dependencies needs the App or this secret there.'
                 required: false
         inputs:
             event-name:
@@ -68,17 +68,17 @@ on:
                 type: string
                 default: ''
 
-permissions:
-    pull-requests: write
-    contents: write
-    # No Dependabot alerts permission. The Gate 1 lookup reads alerts with a
-    # token minted from the caller's GitHub App, or with secrets.token, so a
-    # caller that still grants security-events: read, as v1.6 callers do,
-    # starts this workflow unchanged.
-    # evaluate-pr records its verdict as a commit status, and the scheduled
-    # merge reads it back. Labels cannot carry that verdict: a triage user
-    # can change them.
-    statuses: write
+# No permissions block, here or on any job. The jobs take exactly what the
+# caller grants: pull-requests, contents and statuses write, and on github.com
+# vulnerability-alerts read too, which lets GITHUB_TOKEN read Dependabot
+# alerts for the Gate 1 lookup and the failing-PR notice. A block here would
+# set every scope it leaves out to none, so the caller's grant would never
+# reach the jobs. It cannot list vulnerability-alerts either: GitHub
+# Enterprise Server does not know that scope and fails to parse any workflow
+# that names it. GHES callers pass a GitHub App instead. statuses write is
+# there because evaluate-pr records its verdict as a commit status, and the
+# scheduled merge reads it back. Labels cannot carry that verdict: a triage
+# user can change them.
 
 # github.a8c.com runs jobs on SecEx runners, which drop outbound traffic to any
 # host not listed in SECEX_EGRESS_RULES. They read it from the workflow the run
@@ -529,7 +529,7 @@ jobs:
             # that hold secrets. The token reads Dependabot alerts in this
             # repository only and expires within the hour. When the App is
             # passed but cannot mint (not installed, wrong key), the job fails
-            # here rather than falling back to a token that cannot read alerts.
+            # here rather than falling back to a token that may not read alerts.
             - name: Mint the Dependabot alerts token from the GitHub App
               id: app-token
               if: |
