@@ -22,8 +22,8 @@ setup_file() {
 # drops a github.com caller's vulnerability-alerts: read, and listing that
 # key would refuse to start every caller that does not grant it (QAO-969).
 @test "the workflow declares no permissions block" {
-    ! grep -qE '^permissions:' "$WORKFLOW"
-    ! grep -qE '^        permissions:' "$WORKFLOW"
+    run grep -nE '^(permissions:|        permissions:)' "$WORKFLOW"
+    [ "$status" -eq 1 ]
 }
 
 # fetch-metadata's alert lookup is off, so it needs the token only to list
