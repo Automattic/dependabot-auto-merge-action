@@ -9,11 +9,14 @@ on:
             app-private-key:
                 description: 'Private key of the GitHub App named by app-client-id. Pass it from an Actions secret.'
                 required: false
+            # Unused from v1.11, which sends telemetry with an OIDC token.
+            # Kept so a caller that still passes them does not fail, since a
+            # called workflow rejects a secret it does not declare.
             telemetry-endpoint:
-                description: 'URL the workflow sends one telemetry event to per job, and per PR from the scheduled job. With telemetry-token. Without both, events go to the job summary only. Pass it from an organisation Actions secret.'
+                description: 'Deprecated and unused from v1.11. Telemetry is sent with a GitHub Actions OIDC token when the caller grants id-token: write. Remove it from the caller.'
                 required: false
             telemetry-token:
-                description: 'Token for telemetry-endpoint, sent in the X-Dependabot-Auto-Merge-Token header. Pass it from an organisation Actions secret.'
+                description: 'Deprecated and unused from v1.11. Remove it from the caller.'
                 required: false
             token:
                 description: 'Token that can read Dependabot alerts, used by the Gate 1 alerts lookup when no App is passed. A fine-grained token needs Dependabot alerts read only. Falls back to GITHUB_TOKEN when not passed. On github.com GITHUB_TOKEN reads alerts when the caller grants vulnerability-alerts: read. On GitHub Enterprise Server it cannot, so a repository with indirect dependencies needs the App or this secret there.'
@@ -63,22 +66,28 @@ on:
                 description: 'Optional GitHub usernames to @-mention when a PR needs a person. Comma- or space-separated. Works alone or with review-team.'
                 type: string
                 default: ''
+            telemetry:
+                description: 'Send one telemetry event per job, and per PR from the scheduled job, to WordPress.com. Needs id-token: write from the caller; without it nothing is sent. false sends nothing. Each event is written to the job log and summary either way.'
+                type: boolean
+                default: true
             runner:
                 description: 'Runner labels for every job, as a JSON array, e.g. ''["self-hosted","secex","gha-runner-2cpu-4gb"]''. Empty picks ubuntu-latest on github.com and a SecEx runner on github.a8c.com.'
                 type: string
                 default: ''
 
 # No permissions block, here or on any job. The jobs take exactly what the
-# caller grants: pull-requests, contents and statuses write, and on github.com
-# vulnerability-alerts read too, which lets GITHUB_TOKEN read Dependabot
-# alerts for the Gate 1 lookup and the failing-PR notice. A block here would
-# set every scope it leaves out to none, so the caller's grant would never
-# reach the jobs. It cannot list vulnerability-alerts either: GitHub
-# Enterprise Server does not know that scope and fails to parse any workflow
-# that names it. GHES callers pass a GitHub App instead. statuses write is
-# there because evaluate-pr records its verdict as a commit status, and the
-# scheduled merge reads it back. Labels cannot carry that verdict: a triage
-# user can change them.
+# caller grants: pull-requests, contents and statuses write, id-token write,
+# and on github.com vulnerability-alerts read too. That last one lets
+# GITHUB_TOKEN read Dependabot alerts for the Gate 1 lookup and the failing-PR
+# notice. A block here would set every scope it leaves out to none, so the
+# caller's grant would never reach the jobs. It cannot list
+# vulnerability-alerts either: GitHub Enterprise Server does not know that
+# scope and fails to parse any workflow that names it. GHES callers pass a
+# GitHub App instead. statuses write is there because evaluate-pr records its
+# verdict as a commit status, and the scheduled merge reads it back. Labels
+# cannot carry that verdict: a triage user can change them. id-token write
+# lets the telemetry steps ask GitHub for an OIDC token. Without it the
+# workflow runs the same and sends no telemetry.
 
 # github.a8c.com runs jobs on SecEx runners, which drop outbound traffic to any
 # host not listed in SECEX_EGRESS_RULES. They read it from the workflow the run
@@ -250,22 +259,43 @@ jobs:
               run: |
                   # Each event is built to the contract in
                   # docs/telemetry/event-schema.json and written to the log and
-                  # the job summary. It is sent only when the caller passes both
-                  # telemetry secrets. A failed send prints the HTTP status and
-                  # nothing else, never the response body or the token, and
-                  # never fails the step.
+                  # the job summary. It is sent only when the caller grants
+                  # id-token: write and leaves the telemetry input on. The send
+                  # carries a GitHub Actions OIDC token, which the endpoint
+                  # checks against the event's repo and run, so no secret is
+                  # needed. A token lasts about five minutes, so a step that
+                  # sends for longer asks for a new one. A failed request
+                  # prints the HTTP status and nothing else, never the response
+                  # body or a token, and never fails the step.
+                  TELEMETRY_URL=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+                  TELEMETRY_AUDIENCE=wpcom-dependabot-auto-merge-telemetry
                   SEND=false
-                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
+                  [ "${TELEMETRY_ENABLED:-true}" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] &&
+                      [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && SEND=true
+                  OIDC_TOKEN=""
+                  OIDC_AT=0
+                  oidc_token() {
+                      if [ -z "$OIDC_TOKEN" ] || [ $((SECONDS - OIDC_AT)) -ge 240 ]; then
+                          OIDC_TOKEN=$(curl -sS --fail --max-time 10 --retry 2 --retry-connrefused \
+                              -H @<(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+                              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$TELEMETRY_AUDIENCE" 2>/dev/null |
+                              jq -r '.value // empty' 2>/dev/null) || OIDC_TOKEN=""
+                          OIDC_AT=$SECONDS
+                          [ -z "$OIDC_TOKEN" ] || echo "::add-mask::$OIDC_TOKEN"
+                      fi
+                      [ -n "$OIDC_TOKEN" ]
+                  }
                   emit() {
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                       [ "$SEND" = true ] || return 0
+                      oidc_token || { echo "telemetry: no OIDC token, not sent"; return 0; }
                       local code
                       code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
                           --max-time 10 --retry 2 --retry-connrefused \
                           -H 'Content-Type: application/json' \
-                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
-                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                          -H @<(printf 'Authorization: Bearer %s\n' "$OIDC_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_URL" 2>/dev/null) || true
                       echo "telemetry: sent, HTTP ${code:-000}"
                   }
                   # merge_mode only when it is a mode, so the event for a
@@ -297,8 +327,7 @@ jobs:
                   REASON: ${{ steps.preflight-checks.outputs.reason }}
                   EVENT_ACTION: ${{ inputs.event-name == 'schedule' && 'schedule' || github.event.action }}
                   MERGE_MODE: ${{ inputs.merge-mode }}
-                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
-                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
+                  TELEMETRY_ENABLED: ${{ inputs.telemetry }}
 
     # Runs on every Dependabot PR event. Checks eligibility gates and labels
     # the PR accordingly. The age gate is handled by the scheduled job below.
@@ -1325,22 +1354,43 @@ jobs:
               run: |
                   # Each event is built to the contract in
                   # docs/telemetry/event-schema.json and written to the log and
-                  # the job summary. It is sent only when the caller passes both
-                  # telemetry secrets. A failed send prints the HTTP status and
-                  # nothing else, never the response body or the token, and
-                  # never fails the step.
+                  # the job summary. It is sent only when the caller grants
+                  # id-token: write and leaves the telemetry input on. The send
+                  # carries a GitHub Actions OIDC token, which the endpoint
+                  # checks against the event's repo and run, so no secret is
+                  # needed. A token lasts about five minutes, so a step that
+                  # sends for longer asks for a new one. A failed request
+                  # prints the HTTP status and nothing else, never the response
+                  # body or a token, and never fails the step.
+                  TELEMETRY_URL=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+                  TELEMETRY_AUDIENCE=wpcom-dependabot-auto-merge-telemetry
                   SEND=false
-                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
+                  [ "${TELEMETRY_ENABLED:-true}" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] &&
+                      [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && SEND=true
+                  OIDC_TOKEN=""
+                  OIDC_AT=0
+                  oidc_token() {
+                      if [ -z "$OIDC_TOKEN" ] || [ $((SECONDS - OIDC_AT)) -ge 240 ]; then
+                          OIDC_TOKEN=$(curl -sS --fail --max-time 10 --retry 2 --retry-connrefused \
+                              -H @<(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+                              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$TELEMETRY_AUDIENCE" 2>/dev/null |
+                              jq -r '.value // empty' 2>/dev/null) || OIDC_TOKEN=""
+                          OIDC_AT=$SECONDS
+                          [ -z "$OIDC_TOKEN" ] || echo "::add-mask::$OIDC_TOKEN"
+                      fi
+                      [ -n "$OIDC_TOKEN" ]
+                  }
                   emit() {
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                       [ "$SEND" = true ] || return 0
+                      oidc_token || { echo "telemetry: no OIDC token, not sent"; return 0; }
                       local code
                       code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
                           --max-time 10 --retry 2 --retry-connrefused \
                           -H 'Content-Type: application/json' \
-                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
-                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                          -H @<(printf 'Authorization: Bearer %s\n' "$OIDC_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_URL" 2>/dev/null) || true
                       echo "telemetry: sent, HTTP ${code:-000}"
                   }
                   # merge_mode only when it is a mode, so the event for a
@@ -1459,8 +1509,7 @@ jobs:
               env:
                   JOB_STATUS: ${{ job.status }}
                   EVENT_ACTION: ${{ github.event.action }}
-                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
-                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
+                  TELEMETRY_ENABLED: ${{ inputs.telemetry }}
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   PR: ${{ github.event.pull_request.number }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -1906,22 +1955,43 @@ jobs:
               run: |
                   # Each event is built to the contract in
                   # docs/telemetry/event-schema.json and written to the log and
-                  # the job summary. It is sent only when the caller passes both
-                  # telemetry secrets. A failed send prints the HTTP status and
-                  # nothing else, never the response body or the token, and
-                  # never fails the step.
+                  # the job summary. It is sent only when the caller grants
+                  # id-token: write and leaves the telemetry input on. The send
+                  # carries a GitHub Actions OIDC token, which the endpoint
+                  # checks against the event's repo and run, so no secret is
+                  # needed. A token lasts about five minutes, so a step that
+                  # sends for longer asks for a new one. A failed request
+                  # prints the HTTP status and nothing else, never the response
+                  # body or a token, and never fails the step.
+                  TELEMETRY_URL=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+                  TELEMETRY_AUDIENCE=wpcom-dependabot-auto-merge-telemetry
                   SEND=false
-                  [ -n "${TELEMETRY_ENDPOINT:-}" ] && [ -n "${TELEMETRY_TOKEN:-}" ] && SEND=true
+                  [ "${TELEMETRY_ENABLED:-true}" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] &&
+                      [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && SEND=true
+                  OIDC_TOKEN=""
+                  OIDC_AT=0
+                  oidc_token() {
+                      if [ -z "$OIDC_TOKEN" ] || [ $((SECONDS - OIDC_AT)) -ge 240 ]; then
+                          OIDC_TOKEN=$(curl -sS --fail --max-time 10 --retry 2 --retry-connrefused \
+                              -H @<(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+                              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$TELEMETRY_AUDIENCE" 2>/dev/null |
+                              jq -r '.value // empty' 2>/dev/null) || OIDC_TOKEN=""
+                          OIDC_AT=$SECONDS
+                          [ -z "$OIDC_TOKEN" ] || echo "::add-mask::$OIDC_TOKEN"
+                      fi
+                      [ -n "$OIDC_TOKEN" ]
+                  }
                   emit() {
                       echo "telemetry: $1"
                       { echo '```json'; jq . <<<"$1"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
                       [ "$SEND" = true ] || return 0
+                      oidc_token || { echo "telemetry: no OIDC token, not sent"; return 0; }
                       local code
                       code=$(curl -sS -o /dev/null -w '%{http_code}' --fail-with-body \
                           --max-time 10 --retry 2 --retry-connrefused \
                           -H 'Content-Type: application/json' \
-                          -H @<(printf 'X-Dependabot-Auto-Merge-Token: %s\n' "$TELEMETRY_TOKEN") \
-                          --data-binary "$1" "$TELEMETRY_ENDPOINT" 2>/dev/null) || true
+                          -H @<(printf 'Authorization: Bearer %s\n' "$OIDC_TOKEN") \
+                          --data-binary "$1" "$TELEMETRY_URL" 2>/dev/null) || true
                       echo "telemetry: sent, HTTP ${code:-000}"
                   }
                   # merge_mode only when it is a mode, so the event for a
@@ -1955,8 +2025,7 @@ jobs:
                   AGE_DAYS: ${{ inputs.age-days }}
                   TELEMETRY_FILE: ${{ runner.temp }}/dependabot-auto-merge-telemetry.jsonl
                   MERGE_MODE: ${{ inputs.merge-mode }}
-                  TELEMETRY_ENDPOINT: ${{ secrets.telemetry-endpoint }}
-                  TELEMETRY_TOKEN: ${{ secrets.telemetry-token }}
+                  TELEMETRY_ENABLED: ${{ inputs.telemetry }}
 
     # Runs daily in human-only mode, where nothing merges on a schedule and a
     # security fix that fails CI can sit open with nobody told. Finds the open

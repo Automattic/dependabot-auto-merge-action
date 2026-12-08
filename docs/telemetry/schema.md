@@ -22,12 +22,14 @@ The RFC settled on a new authenticated wpcom endpoint of our own. The existing `
 ```
 POST https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
 Content-Type: application/json
-X-Dependabot-Auto-Merge-Token: <token>
+Authorization: Bearer <GitHub Actions OIDC token>
 ```
 
-A caller passes the URL and the token as the `telemetry-endpoint` and `telemetry-token` secrets, and the workflow sends nothing unless both are set.
+From v1.11 the workflow sends a GitHub Actions OIDC token with the audience `wpcom-dependabot-auto-merge-telemetry`, and sends nothing unless the caller grants `id-token: write` and leaves the `telemetry` input on. The endpoint accepts a token only from the github.com or github.a8c.com issuer, for a repository in an allowed organisation, issued to this repository's `dependabot-auto-merge.yml` at a release commit. The event's `repo`, `github_host`, and the run ID and attempt in `event_id`, must match the token's claims.
 
-One event per job, and one per PR from the scheduled job. Body cap 8 KiB, and the largest example is 764 bytes. Responses are 200 for an accepted event including one reporting a failure, 400 for a validation error, 403 for a bad token, 413 over the cap.
+v1.10 sent `X-Dependabot-Auto-Merge-Token: <token>` instead, from the `telemetry-endpoint` and `telemetry-token` secrets. The endpoint accepts both until the shared token is retired.
+
+One event per job, and one per PR from the scheduled job. Body cap 8 KiB, and the largest example is 764 bytes. Responses are 200 for an accepted event including one reporting a failure, 400 for a validation error, 403 for a refused token or an event that does not match its claims, 413 over the cap.
 
 A passing example, the case where every gate cleared:
 

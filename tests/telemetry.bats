@@ -2,7 +2,7 @@
 # Tests for the dark telemetry emitter (QAO-778). Each job has a "Record
 # telemetry" step that builds its events to the contract in docs/telemetry/
 # and writes them to the log and the job summary. It sends them only when
-# the caller passes both telemetry secrets (QAO-839).
+# the caller grants id-token: write, with an OIDC token (QAO-954).
 #
 # The steps are pulled out of the YAML and run with the step outputs they
 # read set by hand. Every event they print is then checked by the contract's
@@ -42,6 +42,8 @@ setup() {
     export MERGE_MODE=unattended
     export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md"
     : >"$GITHUB_STEP_SUMMARY"
+    # A CI job granted id-token: write would otherwise send for real.
+    unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN TELEMETRY_ENABLED
 }
 
 # The flags match what the steps' `shell: bash` expands to in Actions.
@@ -49,9 +51,10 @@ step() {
     bash --noprofile --norc -e -o pipefail "$1"
 }
 
-# The events the last run printed, one compact JSON object per line.
+# The events the last run printed, one compact JSON object per line. The
+# step's other telemetry lines, such as the send status, are not events.
 events() {
-    sed -n 's/^telemetry: //p' <<<"$output"
+    sed -n 's/^telemetry: {/{/p' <<<"$output"
 }
 
 # Check every event the last run printed against the contract, and keep it
@@ -442,27 +445,35 @@ scheduled() {
     done
 }
 
-# A curl on PATH that records each call and answers with status $CURL_CODE,
-# and exits with $CURL_EXIT when set, as an unreachable host or a 4xx does. Headers passed
-# as @file are read, so the log shows what curl would have sent.
+# A curl on PATH that records each call. A request to the OIDC token URL
+# answers with {"value": $OIDC_VALUE}, or fails with $TOKEN_EXIT. Any other
+# request answers with status $CURL_CODE, and exits with $CURL_EXIT when set,
+# as an unreachable host or a 4xx does. Headers passed as @file are read, so
+# the log shows what curl would have sent.
 stub_curl() {
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     export CURL_LOG="$BATS_TEST_TMPDIR/curl.log"
     : >"$CURL_LOG"
     cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+url=""
 {
     echo "--- call"
     while [ $# -gt 0 ]; do
         case $1 in
             -H) shift; if [[ $1 == @* ]]; then echo "header: $(cat "${1#@}")"; else echo "header: $1"; fi ;;
             --data-binary) shift; echo "body: $1" ;;
-            https://*) echo "url: $1" ;;
+            https://*) url=$1; echo "url: $1" ;;
             *) echo "arg: $1" ;;
         esac
         shift
     done
 } >>"$CURL_LOG"
+if [[ $url == "$ACTIONS_ID_TOKEN_REQUEST_URL"* ]]; then
+    [ "${TOKEN_EXIT:-0}" -eq 0 ] || exit "$TOKEN_EXIT"
+    printf '{"count":1,"value":"%s"}' "${OIDC_VALUE-oidc-jwt-value}"
+    exit 0
+fi
 # curl prints the -w status even when it fails, 000 when nothing answered.
 printf '%s' "${CURL_CODE:-200}"
 exit "${CURL_EXIT:-0}"
@@ -471,74 +482,170 @@ STUB
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
 }
 
-@test "without the telemetry secrets nothing is sent" {
+# What the runner sets when the caller grants id-token: write.
+with_oidc() {
+    export ACTIONS_ID_TOKEN_REQUEST_URL='https://token.example.test/idtoken?api-version=2.0'
+    export ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-secret
+}
+
+ENDPOINT=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+
+token_calls() { grep -c '^url: https://token.example.test/' "$CURL_LOG" || true; }
+send_calls() { grep -cxF "url: $ENDPOINT" "$CURL_LOG" || true; }
+
+@test "without id-token: write nothing is sent" {
     stub_curl
     preflight preflight_pass
     [ ! -s "$CURL_LOG" ]
     grep -qF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY"
 }
 
-@test "with only one telemetry secret nothing is sent" {
+@test "with only one of the token request variables nothing is sent" {
     stub_curl
-    TELEMETRY_ENDPOINT=https://example.test/telemetry preflight preflight_pass
+    ACTIONS_ID_TOKEN_REQUEST_URL=https://token.example.test/idtoken preflight preflight_pass
     [ ! -s "$CURL_LOG" ]
-    TELEMETRY_TOKEN=secret-value preflight preflight_pass
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-secret preflight preflight_pass
     [ ! -s "$CURL_LOG" ]
 }
 
-@test "with both secrets each event is sent once, with its token header" {
+@test "telemetry: false sends nothing, even with id-token: write" {
     stub_curl
-    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
+    with_oidc
+    export TELEMETRY_ENABLED=false
     preflight preflight_pass
-    [ "$(grep -c '^--- call' "$CURL_LOG")" -eq 1 ]
-    grep -qxF 'url: https://example.test/telemetry' "$CURL_LOG"
-    grep -qxF 'header: X-Dependabot-Auto-Merge-Token: secret-value' "$CURL_LOG"
+    [ ! -s "$CURL_LOG" ]
+    grep -qF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY"
+    # The event still goes to the log.
+    valid
+}
+
+@test "the token is requested for the telemetry audience with the request token" {
+    stub_curl
+    with_oidc
+    preflight preflight_pass
+    [ "$(token_calls)" -eq 1 ]
+    grep -qxF 'url: https://token.example.test/idtoken?api-version=2.0&audience=wpcom-dependabot-auto-merge-telemetry' "$CURL_LOG"
+    grep -qxF 'header: Authorization: bearer request-secret' "$CURL_LOG"
+}
+
+@test "each event is sent once to the endpoint with the OIDC token" {
+    stub_curl
+    with_oidc
+    export TELEMETRY_ENABLED=true
+    preflight preflight_pass
+    [ "$(send_calls)" -eq 1 ]
+    grep -qxF 'header: Authorization: Bearer oidc-jwt-value' "$CURL_LOG"
     grep -qxF 'header: Content-Type: application/json' "$CURL_LOG"
+    ! grep -qF 'X-Dependabot-Auto-Merge-Token' "$CURL_LOG"
     [ "$(sed -n 's/^body: //p' "$CURL_LOG" | jq -r .event_id)" = "github.com-1234567897-1-preflight" ]
     grep -qF '### Telemetry (sent)' "$GITHUB_STEP_SUMMARY"
     grep -qxF 'telemetry: sent, HTTP 200' <<<"$output"
 }
 
-@test "the send retries a transient failure and caps its wait" {
+@test "the v1.10 telemetry secrets are ignored" {
     stub_curl
     export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
     preflight preflight_pass
-    local args
-    args=$(sed -n 's/^arg: //p' "$CURL_LOG" | paste -sd' ' -)
-    [[ $args == *"--max-time 10"* ]]
-    [[ $args == *"--retry 2"* ]]
-    [[ $args == *"--retry-connrefused"* ]]
+    [ ! -s "$CURL_LOG" ]
+    with_oidc
+    preflight preflight_pass
+    ! grep -qF example.test/telemetry "$CURL_LOG"
+    ! grep -qF secret-value "$CURL_LOG"
 }
 
-@test "each PR in a scheduled run is sent as its own event" {
+@test "the token request and the send retry a transient failure and cap their wait" {
     stub_curl
-    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
+    with_oidc
+    preflight preflight_pass
+    local call
+    for call in 1 2; do
+        local args
+        args=$(awk -v n="$call" '/^--- call/{c++} c==n && /^arg: /{sub(/^arg: /,""); printf "%s ", $0}' "$CURL_LOG")
+        [[ $args == *"--max-time 10"* ]]
+        [[ $args == *"--retry 2"* ]]
+        [[ $args == *"--retry-connrefused"* ]]
+    done
+}
+
+@test "a scheduled run asks for one token and sends each PR as its own event" {
+    stub_curl
+    with_oidc
     scheduled \
         '{"outcome":"scheduled_merge_merged","pr":"301","pr_head_sha":"1111111111111111111111111111111111111111","pr_age_days":9.4}' \
         '{"outcome":"scheduled_merge_failed","pr":"302","pr_head_sha":"2222222222222222222222222222222222222222","fail_reason":"merge_api_error","pr_age_days":12.1}'
-    [ "$(grep -c '^--- call' "$CURL_LOG")" -eq 2 ]
+    [ "$(token_calls)" -eq 1 ]
+    [ "$(send_calls)" -eq 2 ]
 }
 
-@test "an unreachable endpoint leaves the step green and prints no token" {
+@test "a token older than four minutes is replaced before the next send" {
     stub_curl
-    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value CURL_EXIT=7 CURL_CODE=000
+    with_oidc
+    # The same step with the age limit at 0, so every send finds the token old.
+    grep -qF '[ $((SECONDS - OIDC_AT)) -ge 240 ]' "$SCHEDULED_EMIT"
+    sed 's/-ge 240 ]/-ge 0 ]/' "$SCHEDULED_EMIT" >"$BATS_TEST_TMPDIR/aged.sh"
+    export TELEMETRY_FILE="$BATS_TEST_TMPDIR/decisions.jsonl" MERGE_METHOD=squash AGE_DAYS=7
+    printf '%s\n' \
+        '{"outcome":"scheduled_merge_merged","pr":"301","pr_head_sha":"1111111111111111111111111111111111111111","pr_age_days":9.4}' \
+        '{"outcome":"scheduled_merge_merged","pr":"302","pr_head_sha":"2222222222222222222222222222222222222222","pr_age_days":9.4}' \
+        >"$TELEMETRY_FILE"
+    run step "$BATS_TEST_TMPDIR/aged.sh"
+    [ "$status" -eq 0 ]
+    [ "$(token_calls)" -eq 2 ]
+    [ "$(send_calls)" -eq 2 ]
+}
+
+@test "a failed token request sends nothing and leaves the step green" {
+    stub_curl
+    with_oidc
+    export TOKEN_EXIT=22
+    preflight preflight_pass
+    [ "$(send_calls)" -eq 0 ]
+    grep -qxF 'telemetry: no OIDC token, not sent' <<<"$output"
+    valid
+}
+
+@test "a token response without a value sends nothing" {
+    stub_curl
+    with_oidc
+    export OIDC_VALUE=""
+    preflight preflight_pass
+    [ "$(send_calls)" -eq 0 ]
+    grep -qxF 'telemetry: no OIDC token, not sent' <<<"$output"
+}
+
+@test "the OIDC token is masked and never printed" {
+    stub_curl
+    with_oidc
+    export CURL_EXIT=22 CURL_CODE=403
+    evaluation
+    evaluate
+    grep -qxF '::add-mask::oidc-jwt-value' <<<"$output"
+    [ "$(grep -cF oidc-jwt-value <<<"$output")" -eq 1 ]
+    ! grep -qF request-secret <<<"$output"
+    ! grep -qF oidc-jwt-value "$GITHUB_STEP_SUMMARY"
+    ! grep -qF request-secret "$GITHUB_STEP_SUMMARY"
+}
+
+@test "an unreachable endpoint leaves the step green" {
+    stub_curl
+    with_oidc
+    export CURL_EXIT=7 CURL_CODE=000
     evaluation
     evaluate
     grep -qxF 'telemetry: sent, HTTP 000' <<<"$output"
-    ! grep -qF secret-value <<<"$output"
-    ! grep -qF secret-value "$GITHUB_STEP_SUMMARY"
 }
 
 @test "a rejected event prints only its status" {
     stub_curl
-    export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value CURL_EXIT=22 CURL_CODE=403
+    with_oidc
+    export CURL_EXIT=22 CURL_CODE=403
     preflight preflight_pass
     grep -qxF 'telemetry: sent, HTTP 403' <<<"$output"
 }
 
-@test "without the telemetry secrets no job sends, and each exits 0" {
+@test "without id-token: write no job sends, and each exits 0" {
     stub_curl
-    unset TELEMETRY_ENDPOINT TELEMETRY_TOKEN
+    unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
     # Each helper asserts the step exited 0.
     preflight preflight_pass
     evaluation
@@ -546,6 +653,15 @@ STUB
     scheduled '{"outcome":"scheduled_merge_merged","pr":"301","pr_head_sha":"1111111111111111111111111111111111111111","pr_age_days":9.4}'
     [ ! -s "$CURL_LOG" ]
     [ "$(grep -cxF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY")" -eq 3 ]
+}
+
+@test "each step reads the telemetry input and no telemetry secret" {
+    local id env
+    for id in telemetry-preflight telemetry-evaluate telemetry-scheduled; do
+        env=$(extract_key "$id" env)
+        grep -qxF 'TELEMETRY_ENABLED: ${{ inputs.telemetry }}' <<<"$env"
+        ! grep -qF 'secrets.telemetry' <<<"$env"
+    done
 }
 
 @test "quotes, backslashes and newlines in a value reach the event intact" {

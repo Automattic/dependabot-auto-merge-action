@@ -2,7 +2,7 @@
   "$comment": "Wire contract for the request body the action POSTs to wpcom/v2/dependabot-auto-merge/telemetry. Machine-checked by validate.mjs. Types here are the types that must survive into the Logstash properties object, so changing one is an Elasticsearch mapping change, not a rename.",
   "feature": "dependabot_auto_merge",
   "endpoint": "https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry",
-  "auth_header": "X-Dependabot-Auto-Merge-Token",
+  "auth_header": "Authorization: Bearer <GitHub Actions OIDC token, audience wpcom-dependabot-auto-merge-telemetry>",
   "body_cap_bytes": 8192,
 
   "outcomes": {
