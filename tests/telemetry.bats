@@ -43,7 +43,7 @@ setup() {
     export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md"
     : >"$GITHUB_STEP_SUMMARY"
     # A CI job granted id-token: write would otherwise send for real.
-    unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN TELEMETRY_ENABLED
+    unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN TELEMETRY_ENABLED TELEMETRY_URL
 }
 
 # The flags match what the steps' `shell: bash` expands to in Actions.
@@ -542,6 +542,33 @@ send_calls() { grep -cxF "url: $ENDPOINT" "$CURL_LOG" || true; }
     grep -qxF 'telemetry: sent, HTTP 200' <<<"$output"
 }
 
+@test "telemetry-url sends to another https endpoint" {
+    stub_curl
+    with_oidc
+    export TELEMETRY_URL=https://telemetry.example.test/events
+    preflight preflight_pass
+    grep -qxF 'url: https://telemetry.example.test/events' "$CURL_LOG"
+    [ "$(send_calls)" -eq 0 ]
+}
+
+@test "an empty telemetry-url uses the default" {
+    stub_curl
+    with_oidc
+    export TELEMETRY_URL=""
+    preflight preflight_pass
+    [ "$(send_calls)" -eq 1 ]
+}
+
+@test "a telemetry-url that is not https sends nothing and asks for no token" {
+    stub_curl
+    with_oidc
+    export TELEMETRY_URL=http://telemetry.example.test/events
+    preflight preflight_pass
+    [ ! -s "$CURL_LOG" ]
+    grep -qF '::warning::telemetry-url is not an https URL' <<<"$output"
+    grep -qF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY"
+}
+
 @test "the v1.10 telemetry secrets are ignored" {
     stub_curl
     export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
@@ -660,6 +687,7 @@ send_calls() { grep -cxF "url: $ENDPOINT" "$CURL_LOG" || true; }
     for id in telemetry-preflight telemetry-evaluate telemetry-scheduled; do
         env=$(extract_key "$id" env)
         grep -qxF 'TELEMETRY_ENABLED: ${{ inputs.telemetry }}' <<<"$env"
+        grep -qxF 'TELEMETRY_URL: ${{ inputs.telemetry-url }}' <<<"$env"
         ! grep -qF 'secrets.telemetry' <<<"$env"
     done
 }

@@ -13,7 +13,7 @@ on:
             # Kept so a caller that still passes them does not fail, since a
             # called workflow rejects a secret it does not declare.
             telemetry-endpoint:
-                description: 'Deprecated and unused from v1.11. Telemetry is sent with a GitHub Actions OIDC token when the caller grants id-token: write. Remove it from the caller.'
+                description: 'Deprecated and unused from v1.11, which sends telemetry with a GitHub Actions OIDC token to the telemetry-url input. Remove it from the caller.'
                 required: false
             telemetry-token:
                 description: 'Deprecated and unused from v1.11. Remove it from the caller.'
@@ -67,9 +67,13 @@ on:
                 type: string
                 default: ''
             telemetry:
-                description: 'Send one telemetry event per job, and per PR from the scheduled job, to WordPress.com. Needs id-token: write from the caller; without it nothing is sent. false sends nothing. Each event is written to the job log and summary either way.'
+                description: 'Send one telemetry event per job, and per PR from the scheduled job, to telemetry-url. Needs id-token: write from the caller; without it nothing is sent. false sends nothing. Each event is written to the job log and summary either way.'
                 type: boolean
                 default: true
+            telemetry-url:
+                description: 'Where telemetry events are sent. Must be https. Empty uses the default.'
+                type: string
+                default: 'https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry'
             runner:
                 description: 'Runner labels for every job, as a JSON array, e.g. ''["self-hosted","secex","gha-runner-2cpu-4gb"]''. Empty picks ubuntu-latest on github.com and a SecEx runner on github.a8c.com.'
                 type: string
@@ -264,14 +268,19 @@ jobs:
                   # carries a GitHub Actions OIDC token, which the endpoint
                   # checks against the event's repo and run, so no secret is
                   # needed. A token lasts about five minutes, so a step that
-                  # sends for longer asks for a new one. A failed request
-                  # prints the HTTP status and nothing else, never the response
-                  # body or a token, and never fails the step.
-                  TELEMETRY_URL=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+                  # sends for longer asks for a new one. The token goes only to
+                  # an https URL. A failed request prints the HTTP status and
+                  # nothing else, never the response body or a token, and never
+                  # fails the step.
+                  TELEMETRY_URL=${TELEMETRY_URL:-https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry}
                   TELEMETRY_AUDIENCE=wpcom-dependabot-auto-merge-telemetry
                   SEND=false
                   [ "${TELEMETRY_ENABLED:-true}" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] &&
                       [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && SEND=true
+                  if [ "$SEND" = true ] && [[ $TELEMETRY_URL != https://* ]]; then
+                      echo "::warning::telemetry-url is not an https URL, so no telemetry is sent."
+                      SEND=false
+                  fi
                   OIDC_TOKEN=""
                   OIDC_AT=0
                   oidc_token() {
@@ -328,6 +337,7 @@ jobs:
                   EVENT_ACTION: ${{ inputs.event-name == 'schedule' && 'schedule' || github.event.action }}
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   TELEMETRY_ENABLED: ${{ inputs.telemetry }}
+                  TELEMETRY_URL: ${{ inputs.telemetry-url }}
 
     # Runs on every Dependabot PR event. Checks eligibility gates and labels
     # the PR accordingly. The age gate is handled by the scheduled job below.
@@ -1359,14 +1369,19 @@ jobs:
                   # carries a GitHub Actions OIDC token, which the endpoint
                   # checks against the event's repo and run, so no secret is
                   # needed. A token lasts about five minutes, so a step that
-                  # sends for longer asks for a new one. A failed request
-                  # prints the HTTP status and nothing else, never the response
-                  # body or a token, and never fails the step.
-                  TELEMETRY_URL=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+                  # sends for longer asks for a new one. The token goes only to
+                  # an https URL. A failed request prints the HTTP status and
+                  # nothing else, never the response body or a token, and never
+                  # fails the step.
+                  TELEMETRY_URL=${TELEMETRY_URL:-https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry}
                   TELEMETRY_AUDIENCE=wpcom-dependabot-auto-merge-telemetry
                   SEND=false
                   [ "${TELEMETRY_ENABLED:-true}" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] &&
                       [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && SEND=true
+                  if [ "$SEND" = true ] && [[ $TELEMETRY_URL != https://* ]]; then
+                      echo "::warning::telemetry-url is not an https URL, so no telemetry is sent."
+                      SEND=false
+                  fi
                   OIDC_TOKEN=""
                   OIDC_AT=0
                   oidc_token() {
@@ -1510,6 +1525,7 @@ jobs:
                   JOB_STATUS: ${{ job.status }}
                   EVENT_ACTION: ${{ github.event.action }}
                   TELEMETRY_ENABLED: ${{ inputs.telemetry }}
+                  TELEMETRY_URL: ${{ inputs.telemetry-url }}
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   PR: ${{ github.event.pull_request.number }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -1960,14 +1976,19 @@ jobs:
                   # carries a GitHub Actions OIDC token, which the endpoint
                   # checks against the event's repo and run, so no secret is
                   # needed. A token lasts about five minutes, so a step that
-                  # sends for longer asks for a new one. A failed request
-                  # prints the HTTP status and nothing else, never the response
-                  # body or a token, and never fails the step.
-                  TELEMETRY_URL=https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry
+                  # sends for longer asks for a new one. The token goes only to
+                  # an https URL. A failed request prints the HTTP status and
+                  # nothing else, never the response body or a token, and never
+                  # fails the step.
+                  TELEMETRY_URL=${TELEMETRY_URL:-https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry}
                   TELEMETRY_AUDIENCE=wpcom-dependabot-auto-merge-telemetry
                   SEND=false
                   [ "${TELEMETRY_ENABLED:-true}" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] &&
                       [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && SEND=true
+                  if [ "$SEND" = true ] && [[ $TELEMETRY_URL != https://* ]]; then
+                      echo "::warning::telemetry-url is not an https URL, so no telemetry is sent."
+                      SEND=false
+                  fi
                   OIDC_TOKEN=""
                   OIDC_AT=0
                   oidc_token() {
@@ -2026,6 +2047,7 @@ jobs:
                   TELEMETRY_FILE: ${{ runner.temp }}/dependabot-auto-merge-telemetry.jsonl
                   MERGE_MODE: ${{ inputs.merge-mode }}
                   TELEMETRY_ENABLED: ${{ inputs.telemetry }}
+                  TELEMETRY_URL: ${{ inputs.telemetry-url }}
 
     # Runs daily in human-only mode, where nothing merges on a schedule and a
     # security fix that fails CI can sit open with nobody told. Finds the open

@@ -1765,6 +1765,7 @@ assemble() {
                 # its own block, or the workflow-level one when it has none.
                 | (if $perms.job != null then $perms.job else $perms.workflow end) as $job_perms
                 | {v: input_value($tc; "telemetry")} as $tel
+                | {v: input_value($tc; "telemetry-url")} as $tel_url
                 | ($tc | test("(^|\\n)[ \\t]*telemetry-(token|endpoint)[ \\t]*:")) as $tel_secrets
                 | {
                     present: true,
@@ -1804,7 +1805,13 @@ assemble() {
                     telemetry: {
                       off: (($tel.v // "") == "false"),
                       id_token: grants($job_perms; "id-token"; "write"),
-                      passes_secrets: $tel_secrets
+                      passes_secrets: $tel_secrets,
+                      # The host events go to, from telemetry-url or its default.
+                      # An expression is decided at run time, so it is null.
+                      host: (($tel_url.v // "https://public-api.wordpress.com/")
+                             | if startswith("${{") then null
+                               elif . == "" then "public-api.wordpress.com"
+                               else (capture("^https://(?<h>[^/:?#]+)").h // null) end)
                     }
                   }
               end;
@@ -2099,15 +2106,16 @@ assemble() {
                               else
                                 "the calling job is not granted id-token: write, so from v1.11 the workflow sends no telemetry; add it to both permissions blocks, or set telemetry: false to turn telemetry off on purpose"
                               end)}),
-                # Telemetry leaves the runner only through
-                # public-api.wordpress.com, so on github.a8c.com a caller that
-                # grants id-token: write but does not list the host sends
-                # nothing.
+                # Telemetry leaves the runner only through the telemetry-url
+                # host, public-api.wordpress.com by default, so on
+                # github.a8c.com a caller that grants id-token: write but does
+                # not list that host sends nothing.
                 (select($host == "github.a8c.com" and $caller.present == true and $caller.shape == "recognized"
                         and ($caller.telemetry.off | not) and $caller.telemetry.id_token
-                        and (egress_allows($n.caller.text; "public-api.wordpress.com") | not))
+                        and $caller.telemetry.host != null
+                        and (egress_allows($n.caller.text; $caller.telemetry.host) | not))
                   | {id: "telemetry_unreachable", severity: "low",
-                     detail: "the caller grants id-token: write but does not list public-api.wordpress.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
+                     detail: "the caller grants id-token: write but does not list \($caller.telemetry.host) in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
                 # A caller that grants id-token: write has moved to v1.11,
                 # which ignores the telemetry secrets. A caller pinned to v1.10
                 # still needs them, so it is left alone.

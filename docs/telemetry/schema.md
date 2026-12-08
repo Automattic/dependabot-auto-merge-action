@@ -25,7 +25,7 @@ Content-Type: application/json
 Authorization: Bearer <GitHub Actions OIDC token>
 ```
 
-From v1.11 the workflow sends a GitHub Actions OIDC token with the audience `wpcom-dependabot-auto-merge-telemetry`, and sends nothing unless the caller grants `id-token: write` and leaves the `telemetry` input on. The endpoint accepts a token only from the github.com or github.a8c.com issuer, for a repository in an allowed organisation, issued to this repository's `dependabot-auto-merge.yml` at a release commit. The event's `repo`, `github_host`, and the run ID and attempt in `event_id`, must match the token's claims.
+From v1.11 the workflow sends a GitHub Actions OIDC token with the audience `wpcom-dependabot-auto-merge-telemetry`, and sends nothing unless the caller grants `id-token: write` and leaves the `telemetry` input on. The URL above is the default of the `telemetry-url` input. The endpoint accepts a token only from the github.com or github.a8c.com issuer, for a repository in an allowed organisation, issued to this repository's `dependabot-auto-merge.yml` at a release commit. The event's `repo`, `github_host`, and the run ID and attempt in `event_id`, must match the token's claims.
 
 v1.10 sent `X-Dependabot-Auto-Merge-Token: <token>` instead, from the `telemetry-endpoint` and `telemetry-token` secrets. The endpoint accepts both until the shared token is retired.
 

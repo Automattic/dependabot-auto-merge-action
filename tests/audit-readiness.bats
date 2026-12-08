@@ -1332,6 +1332,17 @@ has_risk() {
     [ "$(has_risk telemetry_unreachable)" = "false" ]
 }
 
+@test "on GHES the egress rules must list the host of telemetry-url" {
+    local url='sub("event-name: \\$\\{\\{ github.event_name \\}\\}"; "event-name: ${{ github.event_name }}\n      telemetry-url: https://telemetry.example.test/events")'
+    repo_set ".caller.text |= ($ID_TOKEN | $url | $WITH_TELEMETRY)"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(has_risk telemetry_unreachable)" = "true" ]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_unreachable")) | .[0].detail')" == *"telemetry.example.test"* ]]
+    repo_set ".caller.text |= ($ID_TOKEN | $url | sub(\"jobs:\\n\"; \"env:\\n  SECEX_EGRESS_RULES: 'github.a8c.com,dependabot-badges.githubapp.com,telemetry.example.test'\\n\\njobs:\\n\"))"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(has_risk telemetry_unreachable)" = "false" ]
+}
+
 @test "on github.com the telemetry host does not matter" {
     repo_set ".caller.text |= ($ID_TOKEN)"
     run_audit
