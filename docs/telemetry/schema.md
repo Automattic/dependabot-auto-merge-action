@@ -125,10 +125,12 @@ log2logstash drops any top-level key outside `log2logstash_allowed_parameters()`
   "duration": 15.8,
   "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081",
   "url": "https://github.com/Automattic/some-repo/actions/runs/1234567897",
-  "properties": { "...": "everything else" },
+  "properties": { "...": "everything else", "auth": "oidc" },
   "es_retention": "3m"
 }
 ```
+
+The endpoint adds `properties.auth` to every event. It is `oidc` for a request with a verified Bearer token and `token` for one with the shared `X-Dependabot-Auto-Merge-Token`, and it is never read from the body. QAO-955 removes the shared token once Kibana shows no `token` events.
 
 ## Three things validation changed
 

@@ -93,6 +93,10 @@ const problems = [];
 const notes = [];
 const fail = (scenario, msg) => problems.push(`${scenario}: ${msg}`);
 
+// The endpoint sets properties.auth itself, so a body field of that name
+// would be overwritten.
+if ('auth' in schema.fields) fail('event-schema.json', 'declares auth, which the endpoint sets in properties');
+
 const typeOf = (v) => {
     if (v === null) return 'null';
     if (Array.isArray(v)) return 'array';
@@ -224,6 +228,10 @@ function transform(body) {
         const def = schema.fields[key];
         if (def?.destination === 'properties') properties[key] = value;
     }
+    // Set by the endpoint from how the request authenticated, never read from
+    // the body: oidc for a verified Bearer token, token for the shared
+    // X-Dependabot-Auto-Merge-Token. From v1.11 the action sends oidc.
+    properties.auth = 'oidc';
 
     const event = {
         feature: body.feature,
