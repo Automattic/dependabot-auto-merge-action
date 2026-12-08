@@ -1252,6 +1252,7 @@ has_risk() {
     run_audit
     [ "$(has_risk telemetry_off)" = "true" ]
     [ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].severity')" = "low" ]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].detail')" == *"not granted id-token: write"* ]]
     [ "$(rec .checks.caller_workflow.status)" = "pass" ]
     [ "$(rec .verdict)" = "ready" ]
 }
@@ -1290,6 +1291,13 @@ has_risk() {
 }
 
 # A caller pinned to v1.10 needs the secrets, and grants no id-token.
+@test "a v1.10 caller sending with the secrets is told it stops at the re-pin" {
+    repo_set ".caller.text |= ($TELEMETRY_SECRET)"
+    run_audit
+    [ "$(has_risk telemetry_off)" = "true" ]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].detail')" == *"only v1.10 reads"* ]]
+}
+
 @test "a v1.10 caller passing the telemetry secrets is left alone" {
     repo_set ".caller.text |= ($TELEMETRY_SECRET)"
     run_audit

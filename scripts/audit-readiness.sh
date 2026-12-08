@@ -2088,11 +2088,17 @@ assemble() {
                 # Telemetry risks. Each is low, since telemetry never changes
                 # a verdict. From v1.11 an event is sent only when the calling
                 # job gets id-token: write and telemetry is not set to false.
-                # A caller that turns telemetry off has none of these.
+                # A caller that turns telemetry off has none of these. A v1.10
+                # caller that passes the secrets still sends, so its
+                # telemetry_off says it stops at the re-pin.
                 (select($caller.present == true and $caller.shape == "recognized"
                         and ($caller.telemetry.off | not) and ($caller.telemetry.id_token | not))
                   | {id: "telemetry_off", severity: "low",
-                     detail: "the calling job is not granted id-token: write, so the workflow sends no telemetry; add it to both permissions blocks, or set telemetry: false to turn telemetry off on purpose"}),
+                     detail: (if $caller.telemetry.passes_secrets then
+                                "the caller sends telemetry with the telemetry secrets, which only v1.10 reads; from v1.11 it sends nothing unless the calling job is granted id-token: write, so add it to both permissions blocks when re-pinning"
+                              else
+                                "the calling job is not granted id-token: write, so from v1.11 the workflow sends no telemetry; add it to both permissions blocks, or set telemetry: false to turn telemetry off on purpose"
+                              end)}),
                 # Telemetry leaves the runner only through
                 # public-api.wordpress.com, so on github.a8c.com a caller that
                 # grants id-token: write but does not list the host sends
