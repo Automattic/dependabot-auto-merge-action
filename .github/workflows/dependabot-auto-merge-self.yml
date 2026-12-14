@@ -29,7 +29,7 @@ jobs:
         # github.com is a mirror. Its main changes only at release time, and
         # pull requests are moved to github.a8c.com.
         if: github.server_url != 'https://github.com'
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@89949a072099163f39d096c60775dc75917e476b # v1.8.2
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@6ae8891940b4b5de57cd3c5e3bbbc3f8367662c8 # v1.9.1
         permissions:
             pull-requests: write
             contents: write
