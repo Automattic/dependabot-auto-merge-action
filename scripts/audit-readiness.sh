@@ -1744,7 +1744,7 @@ assemble() {
                 | {v: input_value($tc; "review-users")} as $rusers
                 | ($t | test("(^|\\n)\\s*schedule\\s*:")) as $has_schedule
                 # Both the workflow-level and job-level blocks must carry
-                # every permission. From v1.11 the workflow has no block of
+                # every permission. From v1.12 the workflow has no block of
                 # its own, so the jobs get exactly what the caller grants.
                 | caller_perms($tc) as $perms
                 | (["pull-requests", "contents", "statuses"]
@@ -1755,11 +1755,18 @@ assemble() {
                 # harmless, and vulnerability-alerts is judged by host below.
                 | ([[$perms.workflow, $perms.job][] | select(. != null) | to_entries[]
                     | select(.value != "none")
-                    | select((.key | IN("pull-requests", "contents", "statuses", "vulnerability-alerts")) | not)
+                    | select((.key | IN("pull-requests", "contents", "statuses", "id-token", "vulnerability-alerts")) | not)
                     | select((.key == "security-events" and .value == "read") | not)
                     | if .key == "*" then .value else "\(.key): \(.value)" end]
                    | unique) as $extra_perms
                 | ([$perms.workflow, $perms.job] | map(select(. != null) | has("vulnerability-alerts")) | any) as $names_alerts
+                # Telemetry is sent with an OIDC token from v1.12, so it needs
+                # id-token: write where the calling job gets its permissions:
+                # its own block, or the workflow-level one when it has none.
+                | (if $perms.job != null then $perms.job else $perms.workflow end) as $job_perms
+                | {v: input_value($tc; "telemetry")} as $tel
+                | {v: input_value($tc; "telemetry-url")} as $tel_url
+                | ($tc | test("(^|\\n)[ \\t]*telemetry-(token|endpoint)[ \\t]*:")) as $tel_secrets
                 | {
                     present: true,
                     shape: $shape,
@@ -1794,6 +1801,17 @@ assemble() {
                       missing: $missing_perms,
                       extra: $extra_perms,
                       names_vulnerability_alerts: $names_alerts
+                    },
+                    telemetry: {
+                      off: (($tel.v // "") == "false"),
+                      id_token: grants($job_perms; "id-token"; "write"),
+                      passes_secrets: $tel_secrets,
+                      # The host events go to, from telemetry-url or its default.
+                      # An expression is decided at run time, so it is null.
+                      host: (($tel_url.v // "https://public-api.wordpress.com/")
+                             | if startswith("${{") then null
+                               elif . == "" then "public-api.wordpress.com"
+                               else (capture("^https://(?<h>[^/:?#]+)").h // null) end)
                     }
                   }
               end;
@@ -2074,16 +2092,38 @@ assemble() {
                         and (egress_allows($n.caller.text; "dependabot-badges.githubapp.com") | not))
                   | {id: "compat_score_unreachable", severity: "medium",
                      detail: "the caller does not list dependabot-badges.githubapp.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so every compatibility score reads as 0 and Gate 3 sends each direct-dependency PR to review"}),
-                # Telemetry leaves the runner only through
-                # public-api.wordpress.com, so on github.a8c.com a caller that
-                # passes the token but not the host sends nothing. A risk, since
-                # telemetry never changes a verdict.
-                (select($host == "github.a8c.com" and $caller.present == true
-                        and ($n.caller.text // "" | test("(^|\\n)[ \\t]*telemetry-token\\s*:"))
-                        and (egress_allows($n.caller.text; "public-api.wordpress.com") | not))
+                # Telemetry risks. Each is low, since telemetry never changes
+                # a verdict. From v1.12 an event is sent only when the calling
+                # job gets id-token: write and telemetry is not set to false.
+                # A caller that turns telemetry off has none of these. A v1.10
+                # or v1.11 caller that passes the secrets still sends, so its
+                # telemetry_off says it stops at the re-pin.
+                (select($caller.present == true and $caller.shape == "recognized"
+                        and ($caller.telemetry.off | not) and ($caller.telemetry.id_token | not))
+                  | {id: "telemetry_off", severity: "low",
+                     detail: (if $caller.telemetry.passes_secrets then
+                                "the caller sends telemetry with the telemetry secrets, which only v1.10 and v1.11 read; from v1.12 it sends nothing unless the calling job is granted id-token: write, so add it to both permissions blocks when re-pinning"
+                              else
+                                "the calling job is not granted id-token: write, so from v1.12 the workflow sends no telemetry; add it to both permissions blocks, or set telemetry: false to turn telemetry off on purpose"
+                              end)}),
+                # Telemetry leaves the runner only through the telemetry-url
+                # host, public-api.wordpress.com by default, so on
+                # github.a8c.com a caller that grants id-token: write but does
+                # not list that host sends nothing.
+                (select($host == "github.a8c.com" and $caller.present == true and $caller.shape == "recognized"
+                        and ($caller.telemetry.off | not) and $caller.telemetry.id_token
+                        and $caller.telemetry.host != null
+                        and (egress_allows($n.caller.text; $caller.telemetry.host) | not))
                   | {id: "telemetry_unreachable", severity: "low",
-                     detail: "the caller passes telemetry-token but does not list public-api.wordpress.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
-                # The workflow has no permissions block from v1.11, so every
+                     detail: "the caller grants id-token: write but does not list \($caller.telemetry.host) in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
+                # A caller that grants id-token: write has moved to v1.12,
+                # which ignores the telemetry secrets. A caller pinned to v1.10
+                # or v1.11 still needs them, so it is left alone.
+                (select($caller.present == true and $caller.shape == "recognized"
+                        and $caller.telemetry.id_token and $caller.telemetry.passes_secrets)
+                  | {id: "telemetry_secrets_unused", severity: "low",
+                     detail: "the caller passes telemetry-endpoint or telemetry-token, which the workflow no longer uses from v1.12; remove them"}),
+                # The workflow has no permissions block from v1.12, so every
                 # scope the caller grants reaches its jobs. A risk, since the
                 # workflow still works.
                 (select($caller.present == true and $caller.shape == "recognized"

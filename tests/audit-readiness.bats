@@ -1095,8 +1095,9 @@ with_input() {
         | sed 's/@<sha>/@8143c95d871e96dc12cb448aa1dde9c2abae694e/')
     [[ $readme_caller == *"statuses: write"* ]]
     [ "$(grep -c '^ *vulnerability-alerts: read$' <<<"$readme_caller")" -eq 2 ]
+    [ "$(grep -c '^ *id-token: write$' <<<"$readme_caller")" -eq 2 ]
     [[ $readme_caller != *"app-client-id"* ]]
-    [[ $readme_caller == *"telemetry-token: \${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}"* ]]
+    [[ $readme_caller != *"telemetry-"* ]]
     repo_set ".caller.text = $(jq -n --arg t "$readme_caller" '$t')"
     secrets_fixture ""
     org_secrets_fixture ""
@@ -1105,6 +1106,7 @@ with_input() {
     [ "$(rec .checks.alerts_token.status)" = "pass" ]
     [[ "$(rec .checks.alerts_token.detail)" == *"GITHUB_TOKEN"* ]]
     [ "$(rec '.risks | map(.id) | index("extra_permissions")')" = "null" ]
+    [ "$(rec '[.risks[].id | select(startswith("telemetry_"))]')" = "[]" ]
     [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
 }
 
@@ -1118,7 +1120,8 @@ with_input() {
     [[ $readme_caller != *"vulnerability-alerts"* ]]
     [[ $readme_caller == *"app-client-id: \${{ secrets.DEPENDABOT_APP_CLIENT_ID }}"* ]]
     [[ $readme_caller == *"app-private-key: \${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}"* ]]
-    [[ $readme_caller == *"telemetry-token: \${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}"* ]]
+    [ "$(grep -c '^ *id-token: write$' <<<"$readme_caller")" -eq 2 ]
+    [[ $readme_caller != *"telemetry-"* ]]
     repo_set ".caller.text = $(jq -n --arg t "$readme_caller" '$t')"
     secrets_fixture ""
     org_secrets_fixture "DEPENDABOT_APP_CLIENT_ID,DEPENDABOT_APP_PRIVATE_KEY"
@@ -1127,7 +1130,7 @@ with_input() {
     [ "$(rec .checks.alerts_token.status)" = "pass" ]
     [ "$(rec '.risks | map(.id) | index("extra_permissions")')" = "null" ]
     [ "$(rec '.risks | map(.id) | index("compat_score_unreachable")')" = "null" ]
-    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+    [ "$(rec '[.risks[].id | select(startswith("telemetry_"))]')" = "[]" ]
     [ "$(rec '.risks | map(.id) | index("failing_pr_notice_off")')" = "null" ]
 }
 
@@ -1230,42 +1233,120 @@ GRANT_BOTH='gsub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)vulner
     [ "$(rec '.risks | map(.id) | index("extra_permissions")')" = "null" ]
 }
 
-# --- SecEx egress for telemetry -------------------------------------------------
+# --- telemetry (QAO-954) -------------------------------------------------------
 
+# good_caller with id-token: write in both blocks, which v1.12 needs to send.
+ID_TOKEN='gsub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)id-token: write\n")'
 # The base caller passes a token secret, so these add telemetry-token after it.
 TELEMETRY_SECRET='sub("QUALITYOPS_DEPENDABOT_ALERTS_TOKEN \\}\\}"; "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN }}\n      telemetry-token: ${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}")'
+TELEMETRY_FALSE='sub("event-name: \\$\\{\\{ github.event_name \\}\\}"; "event-name: ${{ github.event_name }}\n      telemetry: false")'
 BADGES_ONLY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,dependabot-badges.githubapp.com'"'"'\n\njobs:\n")'
 WITH_TELEMETRY='sub("jobs:\n"; "env:\n  SECEX_EGRESS_RULES: '"'"'github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'"'"'\n\njobs:\n")'
 
-@test "on GHES a caller passing telemetry-token without the telemetry host is a risk" {
-    repo_set ".caller.text |= ($TELEMETRY_SECRET | $BADGES_ONLY)"
-    GH_HOST=github.a8c.com run_audit
-    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable") != null')" = "true" ]
+has_risk() {
+    rec ".risks | map(.id) | index(\"$1\") != null"
+}
+
+@test "a caller without id-token: write sends no telemetry, which is a risk" {
+    repo_set
+    run_audit
+    [ "$(has_risk telemetry_off)" = "true" ]
+    [ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].severity')" = "low" ]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].detail')" == *"not granted id-token: write"* ]]
+    [ "$(rec .checks.caller_workflow.status)" = "pass" ]
     [ "$(rec .verdict)" = "ready" ]
 }
 
-@test "on GHES a caller passing telemetry-token with the telemetry host is no risk" {
-    repo_set ".caller.text |= ($TELEMETRY_SECRET | $WITH_TELEMETRY)"
-    GH_HOST=github.a8c.com run_audit
-    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+@test "a caller granting id-token: write in both blocks sends telemetry" {
+    repo_set ".caller.text |= ($ID_TOKEN)"
+    run_audit
+    [ "$(has_risk telemetry_off)" = "false" ]
+    [ "$(has_risk extra_permissions)" = "false" ]
 }
 
-@test "on GHES a caller that passes no telemetry-token needs no telemetry host" {
+# The calling job's own block decides what it gets.
+@test "id-token: write at workflow level only, under a job block that leaves it out, is a risk" {
+    repo_set ".caller.text |= ($ID_TOKEN | sub(\"      id-token: write\\n\"; \"\"))"
+    run_audit
+    [ "$(has_risk telemetry_off)" = "true" ]
+}
+
+@test "id-token: write at workflow level counts when the job has no permissions block" {
+    repo_set ".caller.text |= ($ID_TOKEN | sub(\"    permissions:\\n(      [^\\n]*\\n)+\"; \"\"))"
+    run_audit
+    [ "$(has_risk telemetry_off)" = "false" ]
+}
+
+@test "telemetry: false turns telemetry off with no risk" {
+    repo_set ".caller.text |= ($TELEMETRY_FALSE)"
+    run_audit
+    [ "$(rec .caller.telemetry.off)" = "true" ]
+    [ "$(has_risk telemetry_off)" = "false" ]
+}
+
+@test "a v1.12 caller still passing the telemetry secrets is a risk" {
+    repo_set ".caller.text |= ($ID_TOKEN | $TELEMETRY_SECRET)"
+    run_audit
+    [ "$(has_risk telemetry_secrets_unused)" = "true" ]
+}
+
+# A caller pinned to v1.10 or v1.11 needs the secrets, and grants no id-token.
+@test "a v1.10 or v1.11 caller sending with the secrets is told it stops at the re-pin" {
+    repo_set ".caller.text |= ($TELEMETRY_SECRET)"
+    run_audit
+    [ "$(has_risk telemetry_off)" = "true" ]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].detail')" == *"only v1.10 and v1.11 read"* ]]
+}
+
+@test "a v1.10 or v1.11 caller passing the telemetry secrets is left alone" {
+    repo_set ".caller.text |= ($TELEMETRY_SECRET)"
+    run_audit
+    [ "$(has_risk telemetry_secrets_unused)" = "false" ]
+}
+
+@test "a commented-out telemetry-token is not passed" {
+    repo_set ".caller.text |= ($ID_TOKEN | sub(\"QUALITYOPS_DEPENDABOT_ALERTS_TOKEN \\\\}\\\\}\"; \"QUALITYOPS_DEPENDABOT_ALERTS_TOKEN }}\\n      # telemetry-token: x\"))"
+    run_audit
+    [ "$(has_risk telemetry_secrets_unused)" = "false" ]
+}
+
+@test "on GHES a caller granting id-token: write without the telemetry host is a risk" {
+    repo_set ".caller.text |= ($ID_TOKEN | $BADGES_ONLY)"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(has_risk telemetry_unreachable)" = "true" ]
+    [ "$(rec .verdict)" = "ready" ]
+}
+
+@test "on GHES a caller granting id-token: write with the telemetry host is no risk" {
+    repo_set ".caller.text |= ($ID_TOKEN | $WITH_TELEMETRY)"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(has_risk telemetry_unreachable)" = "false" ]
+}
+
+@test "on GHES a caller that sends no telemetry needs no telemetry host" {
+    repo_set ".caller.text |= ($ID_TOKEN | $TELEMETRY_FALSE | $BADGES_ONLY)"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(has_risk telemetry_unreachable)" = "false" ]
     repo_set ".caller.text |= $BADGES_ONLY"
     GH_HOST=github.a8c.com run_audit
-    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+    [ "$(has_risk telemetry_unreachable)" = "false" ]
 }
 
-@test "on GHES a commented-out telemetry-token is not passed" {
-    repo_set '.caller.text |= sub("QUALITYOPS_DEPENDABOT_ALERTS_TOKEN \\}\\}"; "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN }}\n      # telemetry-token: x")'
+@test "on GHES the egress rules must list the host of telemetry-url" {
+    local url='sub("event-name: \\$\\{\\{ github.event_name \\}\\}"; "event-name: ${{ github.event_name }}\n      telemetry-url: https://telemetry.example.test/events")'
+    repo_set ".caller.text |= ($ID_TOKEN | $url | $WITH_TELEMETRY)"
     GH_HOST=github.a8c.com run_audit
-    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+    [ "$(has_risk telemetry_unreachable)" = "true" ]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_unreachable")) | .[0].detail')" == *"telemetry.example.test"* ]]
+    repo_set ".caller.text |= ($ID_TOKEN | $url | sub(\"jobs:\\n\"; \"env:\\n  SECEX_EGRESS_RULES: 'github.a8c.com,dependabot-badges.githubapp.com,telemetry.example.test'\\n\\njobs:\\n\"))"
+    GH_HOST=github.a8c.com run_audit
+    [ "$(has_risk telemetry_unreachable)" = "false" ]
 }
 
 @test "on github.com the telemetry host does not matter" {
-    repo_set ".caller.text |= $TELEMETRY_SECRET"
+    repo_set ".caller.text |= ($ID_TOKEN)"
     run_audit
-    [ "$(rec '.risks | map(.id) | index("telemetry_unreachable")')" = "null" ]
+    [ "$(has_risk telemetry_unreachable)" = "false" ]
 }
 
 # --- SecEx egress for the compatibility score ---------------------------------
