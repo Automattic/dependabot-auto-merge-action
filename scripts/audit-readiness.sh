@@ -1744,7 +1744,7 @@ assemble() {
                 | {v: input_value($tc; "review-users")} as $rusers
                 | ($t | test("(^|\\n)\\s*schedule\\s*:")) as $has_schedule
                 # Both the workflow-level and job-level blocks must carry
-                # every permission. From v1.11 the workflow has no block of
+                # every permission. From v1.12 the workflow has no block of
                 # its own, so the jobs get exactly what the caller grants.
                 | caller_perms($tc) as $perms
                 | (["pull-requests", "contents", "statuses"]
@@ -1760,7 +1760,7 @@ assemble() {
                     | if .key == "*" then .value else "\(.key): \(.value)" end]
                    | unique) as $extra_perms
                 | ([$perms.workflow, $perms.job] | map(select(. != null) | has("vulnerability-alerts")) | any) as $names_alerts
-                # Telemetry is sent with an OIDC token from v1.11, so it needs
+                # Telemetry is sent with an OIDC token from v1.12, so it needs
                 # id-token: write where the calling job gets its permissions:
                 # its own block, or the workflow-level one when it has none.
                 | (if $perms.job != null then $perms.job else $perms.workflow end) as $job_perms
@@ -2093,18 +2093,18 @@ assemble() {
                   | {id: "compat_score_unreachable", severity: "medium",
                      detail: "the caller does not list dependabot-badges.githubapp.com in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so every compatibility score reads as 0 and Gate 3 sends each direct-dependency PR to review"}),
                 # Telemetry risks. Each is low, since telemetry never changes
-                # a verdict. From v1.11 an event is sent only when the calling
+                # a verdict. From v1.12 an event is sent only when the calling
                 # job gets id-token: write and telemetry is not set to false.
                 # A caller that turns telemetry off has none of these. A v1.10
-                # caller that passes the secrets still sends, so its
+                # or v1.11 caller that passes the secrets still sends, so its
                 # telemetry_off says it stops at the re-pin.
                 (select($caller.present == true and $caller.shape == "recognized"
                         and ($caller.telemetry.off | not) and ($caller.telemetry.id_token | not))
                   | {id: "telemetry_off", severity: "low",
                      detail: (if $caller.telemetry.passes_secrets then
-                                "the caller sends telemetry with the telemetry secrets, which only v1.10 reads; from v1.11 it sends nothing unless the calling job is granted id-token: write, so add it to both permissions blocks when re-pinning"
+                                "the caller sends telemetry with the telemetry secrets, which only v1.10 and v1.11 read; from v1.12 it sends nothing unless the calling job is granted id-token: write, so add it to both permissions blocks when re-pinning"
                               else
-                                "the calling job is not granted id-token: write, so from v1.11 the workflow sends no telemetry; add it to both permissions blocks, or set telemetry: false to turn telemetry off on purpose"
+                                "the calling job is not granted id-token: write, so from v1.12 the workflow sends no telemetry; add it to both permissions blocks, or set telemetry: false to turn telemetry off on purpose"
                               end)}),
                 # Telemetry leaves the runner only through the telemetry-url
                 # host, public-api.wordpress.com by default, so on
@@ -2116,14 +2116,14 @@ assemble() {
                         and (egress_allows($n.caller.text; $caller.telemetry.host) | not))
                   | {id: "telemetry_unreachable", severity: "low",
                      detail: "the caller grants id-token: write but does not list \($caller.telemetry.host) in SECEX_EGRESS_RULES; SecEx runners read egress rules from the caller only, so no telemetry event is sent"}),
-                # A caller that grants id-token: write has moved to v1.11,
+                # A caller that grants id-token: write has moved to v1.12,
                 # which ignores the telemetry secrets. A caller pinned to v1.10
-                # still needs them, so it is left alone.
+                # or v1.11 still needs them, so it is left alone.
                 (select($caller.present == true and $caller.shape == "recognized"
                         and $caller.telemetry.id_token and $caller.telemetry.passes_secrets)
                   | {id: "telemetry_secrets_unused", severity: "low",
-                     detail: "the caller passes telemetry-endpoint or telemetry-token, which the workflow no longer uses from v1.11; remove them"}),
-                # The workflow has no permissions block from v1.11, so every
+                     detail: "the caller passes telemetry-endpoint or telemetry-token, which the workflow no longer uses from v1.12; remove them"}),
+                # The workflow has no permissions block from v1.12, so every
                 # scope the caller grants reaches its jobs. A risk, since the
                 # workflow still works.
                 (select($caller.present == true and $caller.shape == "recognized"

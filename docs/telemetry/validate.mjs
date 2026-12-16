@@ -230,7 +230,7 @@ function transform(body) {
     }
     // Set by the endpoint from how the request authenticated, never read from
     // the body: oidc for a verified Bearer token, token for the shared
-    // X-Dependabot-Auto-Merge-Token. From v1.11 the action sends oidc.
+    // X-Dependabot-Auto-Merge-Token. From v1.12 the action sends oidc.
     properties.auth = 'oidc';
 
     const event = {

@@ -57,7 +57,7 @@ permissions:
 
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.11
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.12
         permissions:
             pull-requests: write
             contents: write
@@ -68,12 +68,12 @@ jobs:
             event-name: ${{ github.event_name }}
 ```
 
-From v1.11, `vulnerability-alerts: read` lets the workflow's `GITHUB_TOKEN` read Dependabot alerts, so a github.com caller needs no GitHub App and no token secret. Grant it in both blocks. `id-token: write` lets the workflow send [telemetry](#telemetry) with a GitHub Actions OIDC token instead of a shared secret. The workflow has no permissions block of its own, so its jobs get exactly what this caller grants, and nothing it leaves out. Grant only the scopes above. The [readiness audit](#auditing-readiness-across-an-organisation) reports any others as a risk.
+From v1.12, `vulnerability-alerts: read` lets the workflow's `GITHUB_TOKEN` read Dependabot alerts, so a github.com caller needs no GitHub App and no token secret. Grant it in both blocks. `id-token: write` lets the workflow send [telemetry](#telemetry) with a GitHub Actions OIDC token instead of a shared secret. The workflow has no permissions block of its own, so its jobs get exactly what this caller grants, and nothing it leaves out. Grant only the scopes above. The [readiness audit](#auditing-readiness-across-an-organisation) reports any others as a risk.
 
 Pin to the commit SHA a release tag points at, with the tag in a trailing comment — the same way this repo pins third-party actions. Tags name releases; they are not pinning targets, and none of them float. Resolve the SHA with:
 
 ```bash
-gh api repos/Automattic/dependabot-auto-merge-action/commits/v1.11 --jq .sha
+gh api repos/Automattic/dependabot-auto-merge-action/commits/v1.12 --jq .sha
 ```
 
 On GitHub Enterprise Server, set `GH_HOST` first, for example `export GH_HOST=github.a8c.com`. Every `gh` command in this README then talks to that host.
@@ -82,9 +82,9 @@ That's it. All inputs have defaults that match the original P2 configuration, so
 
 Callers pinned at v1.6 or earlier: the `security-fast-track` label no longer enables auto-merge. Enable auto-merge on the PR instead, with the button or `gh pr merge --auto`. Add `auto_merge_enabled` to `types` when you re-pin, so the audit comment posts on that event rather than on the PR's next push.
 
-#### Upgrading a caller to v1.11
+#### Upgrading a caller to v1.12
 
-On either host, add `id-token: write` to both permissions blocks and remove the `telemetry-endpoint` and `telemetry-token` secrets. The `DEPENDABOT_TELEMETRY_ENDPOINT` and `DEPENDABOT_TELEMETRY_TOKEN` organisation secrets can go once no caller is pinned to v1.10. v1.11 sends telemetry with an OIDC token and ignores the two secrets, so a caller that still passes them keeps working. A caller without `id-token: write` also keeps working, and sends no telemetry.
+On either host, add `id-token: write` to both permissions blocks and remove the `telemetry-endpoint` and `telemetry-token` secrets. The `DEPENDABOT_TELEMETRY_ENDPOINT` and `DEPENDABOT_TELEMETRY_TOKEN` organisation secrets can go once no caller is pinned to v1.10 or v1.11. v1.12 sends telemetry with an OIDC token and ignores the two secrets, so a caller that still passes them keeps working. A caller without `id-token: write` also keeps working, and sends no telemetry.
 
 On github.com, also add `vulnerability-alerts: read` to both permissions blocks and re-pin. A caller that passes the GitHub App secrets or a `token` secret keeps working, and the workflow still uses them ahead of `GITHUB_TOKEN`. A caller that re-pins without the grant and passes neither still starts, but Gate 1 cannot read alerts, so every security PR it cannot match from PR metadata goes to review.
 
@@ -125,7 +125,7 @@ env:
 
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.11
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.12
         permissions:
             pull-requests: write
             contents: write
@@ -362,8 +362,8 @@ A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missin
 | `review-team` | string | `''` | GitHub team slugs (`org/team`), comma- or space-separated, @-mentioned when a PR needs a person. That is the routing comment in `unattended` mode, and the ready and failing-checks comments in `human-only` mode. A leading `@` is optional. A bare username still gets a mention, with a warning, since callers before v1.10 had no other way to name a person. Optional, but without it or `review-users` nobody is told. |
 | `review-users` | string | `''` | GitHub usernames, comma- or space-separated, @-mentioned in the same comments as `review-team`. A leading `@` is optional. Set it alone or with `review-team`. From v1.10. |
 | `runner` | string | `''` | Optional. Runner labels for every job, as a JSON array such as `'["self-hosted","secex","gha-runner-2cpu-4gb"]'`. Empty picks `ubuntu-latest` on github.com and a SecEx runner on github.a8c.com. |
-| `telemetry` | boolean | `true` | Send telemetry to WordPress.com. Needs `id-token: write` from the caller. `false` sends nothing. See [Telemetry](#telemetry). From v1.11. |
-| `telemetry-url` | string | `'https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry'` | Where telemetry events are sent. Must be https, or nothing is sent. Empty uses the default. From v1.11. |
+| `telemetry` | boolean | `true` | Send telemetry to WordPress.com. Needs `id-token: write` from the caller. `false` sends nothing. See [Telemetry](#telemetry). From v1.12. |
+| `telemetry-url` | string | `'https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry'` | Where telemetry events are sent. Must be https, or nothing is sent. Empty uses the default. From v1.12. |
 
 ## Secrets
 
@@ -372,8 +372,8 @@ A `CODEOWNERS` team the host does not have is listed in `owner.codeowners_missin
 | `app-client-id` | No | Client ID of a GitHub App with **Dependabot alerts: Read**, which GitHub Enterprise Server callers need. With `app-private-key`, the Gate 1 alerts lookup mints a token from the App, scoped to the calling repository, and uses it ahead of `token`. Pass it from an Actions secret. From v1.8. |
 | `app-private-key` | No | Private key of that App. Pass it from an Actions secret. From v1.8. |
 | `token` | No | Token used to read Dependabot alerts, by the Gate 1 alerts lookup, when no App is passed. A fine-grained token needs **Dependabot alerts: Read** only. Falls back to `GITHUB_TOKEN` when not passed, which reads alerts on github.com when the caller grants `vulnerability-alerts: read`, and cannot read them on GitHub Enterprise Server. |
-| `telemetry-endpoint` | No | Deprecated. Used by v1.10 only, and ignored from v1.11, which sends telemetry to the `telemetry-url` input with an OIDC token. Remove it when you re-pin. |
-| `telemetry-token` | No | Deprecated. Used by v1.10 only, and ignored from v1.11. Remove it when you re-pin. |
+| `telemetry-endpoint` | No | Deprecated. Used by v1.10 and v1.11 only, and ignored from v1.12, which sends telemetry to the `telemetry-url` input with an OIDC token. Remove it when you re-pin. |
+| `telemetry-token` | No | Deprecated. Used by v1.10 and v1.11 only, and ignored from v1.12. Remove it when you re-pin. |
 
 ## Customisation examples
 
@@ -438,7 +438,7 @@ permissions:
     vulnerability-alerts: read  # github.com only: read Dependabot alerts with GITHUB_TOKEN
 ```
 
-These are the minimum required, except `id-token: write`, without which the workflow runs the same and sends no telemetry. Leave out `vulnerability-alerts` on GitHub Enterprise Server, which fails to parse it. From v1.11 the workflow has no permissions block of its own, so its jobs get every scope the caller grants. Grant no more than these. The fast-track check reads the PR's auto-merge state through the pulls API, which `pull-requests` covers. If your repo uses a restrictive default permissions policy, set them explicitly on the job as shown in the usage example above.
+These are the minimum required, except `id-token: write`, without which the workflow runs the same and sends no telemetry. Leave out `vulnerability-alerts` on GitHub Enterprise Server, which fails to parse it. From v1.12 the workflow has no permissions block of its own, so its jobs get every scope the caller grants. Grant no more than these. The fast-track check reads the PR's auto-merge state through the pulls API, which `pull-requests` covers. If your repo uses a restrictive default permissions policy, set them explicitly on the job as shown in the usage example above.
 
 **`statuses: write` is a breaking change for callers pinned at v1.6 or earlier.** Add it to both `permissions` blocks when you re-pin. A caller that still grants `security-events: read` can keep it, since the workflow no longer requests it. Without `statuses: write` GitHub refuses to start the reusable workflow, because a called workflow cannot hold a permission its caller did not grant. The workflow writes a `dependabot-auto-merge/eligibility` commit status when a PR passes the gates, and the scheduled merge will not act on a PR without one. See [How it works](#scheduled-merge-job-triggers-on-schedule) for why a label is not enough.
 
@@ -468,7 +468,7 @@ A PAT, or a fine-grained token with **Dependabot alerts: Read** on the target re
 ```yaml
 jobs:
     dependabot-auto-merge:
-        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.11
+        uses: Automattic/dependabot-auto-merge-action/.github/workflows/dependabot-auto-merge.yml@<sha> # v1.12
         permissions:
             pull-requests: write
             contents: write
@@ -618,9 +618,9 @@ The job reads checks with `GITHUB_TOKEN`, which has no `checks` permission, so n
 
 Each job except `notify-failing` and `reconcile-prs` ends with a "Record telemetry" step. It builds one event per job, or one per PR from the scheduled merge, to the contract in [`docs/telemetry/`](docs/telemetry/schema.md), and writes it to the job log, on a line starting `telemetry: `, and to the job summary.
 
-From v1.11 an event is sent when the caller grants `id-token: write`, as the README callers do, and does not set `telemetry: false`. The step asks GitHub for an OIDC token with the audience `wpcom-dependabot-auto-merge-telemetry` and sends it as a Bearer token to `telemetry-url`. Its default, `https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry`, is a wpcom REST route that writes each event to Logstash under `feature:dependabot_auto_merge`. No secret is involved. The endpoint checks GitHub's signature, that the token was issued to this workflow at a release commit in an Automattic or WooCommerce organisation, and that the event's `repo`, `github_host` and `event_id` match the repository and run the token names. A token lasts about five minutes, so a step that sends for longer asks for a new one.
+From v1.12 an event is sent when the caller grants `id-token: write`, as the README callers do, and does not set `telemetry: false`. The step asks GitHub for an OIDC token with the audience `wpcom-dependabot-auto-merge-telemetry` and sends it as a Bearer token to `telemetry-url`. Its default, `https://public-api.wordpress.com/wpcom/v2/dependabot-auto-merge/telemetry`, is a wpcom REST route that writes each event to Logstash under `feature:dependabot_auto_merge`. No secret is involved. The endpoint checks GitHub's signature, that the token was issued to this workflow at a release commit in an Automattic or WooCommerce organisation, and that the event's `repo`, `github_host` and `event_id` match the repository and run the token names. A token lasts about five minutes, so a step that sends for longer asks for a new one.
 
-v1.10 sent events with the `telemetry-endpoint` and `telemetry-token` secrets instead. v1.11 still declares them, so a caller that passes them does not fail, but it ignores them.
+v1.10 and v1.11 sent events with the `telemetry-endpoint` and `telemetry-token` secrets instead. v1.12 still declares them, so a caller that passes them does not fail, but it ignores them.
 
 Each event is posted with `curl --max-time 10 --retry 2`. The log shows the HTTP status of each send and nothing else, never the response body or a token. When GitHub gives no token, the log says so and the event is not sent. Every event carries an `event_id`, and the endpoint drops one it has already written, so a retried send is counted once. A re-run has a new run attempt, so its events count.
 

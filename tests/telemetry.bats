@@ -569,7 +569,7 @@ send_calls() { grep -cxF "url: $ENDPOINT" "$CURL_LOG" || true; }
     grep -qF '### Telemetry (not sent)' "$GITHUB_STEP_SUMMARY"
 }
 
-@test "the v1.10 telemetry secrets are ignored" {
+@test "the v1.10 and v1.11 telemetry secrets are ignored" {
     stub_curl
     export TELEMETRY_ENDPOINT=https://example.test/telemetry TELEMETRY_TOKEN=secret-value
     preflight preflight_pass

@@ -9,14 +9,14 @@ on:
             app-private-key:
                 description: 'Private key of the GitHub App named by app-client-id. Pass it from an Actions secret.'
                 required: false
-            # Unused from v1.11, which sends telemetry with an OIDC token.
+            # Unused from v1.12, which sends telemetry with an OIDC token.
             # Kept so a caller that still passes them does not fail, since a
             # called workflow rejects a secret it does not declare.
             telemetry-endpoint:
-                description: 'Deprecated and unused from v1.11, which sends telemetry with a GitHub Actions OIDC token to the telemetry-url input. Remove it from the caller.'
+                description: 'Deprecated and unused from v1.12, which sends telemetry with a GitHub Actions OIDC token to the telemetry-url input. Remove it from the caller.'
                 required: false
             telemetry-token:
-                description: 'Deprecated and unused from v1.11. Remove it from the caller.'
+                description: 'Deprecated and unused from v1.12. Remove it from the caller.'
                 required: false
             token:
                 description: 'Token that can read Dependabot alerts, used by the Gate 1 alerts lookup when no App is passed. A fine-grained token needs Dependabot alerts read only. Falls back to GITHUB_TOKEN when not passed. On github.com GITHUB_TOKEN reads alerts when the caller grants vulnerability-alerts: read. On GitHub Enterprise Server it cannot, so a repository with indirect dependencies needs the App or this secret there.'

@@ -20,7 +20,7 @@ permissions:
 
 # SecEx runners read egress rules from this file, not from the workflow it
 # calls. The badges host serves the Gate 3 compatibility score, and
-# public-api.wordpress.com receives telemetry from v1.11, which sends it with
+# public-api.wordpress.com receives telemetry from v1.12, which sends it with
 # an OIDC token when the caller grants id-token: write.
 env:
     SECEX_EGRESS_RULES: 'github.a8c.com,*.github.a8c.com,dependabot-badges.githubapp.com,public-api.wordpress.com'

@@ -1235,7 +1235,7 @@ GRANT_BOTH='gsub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)vulner
 
 # --- telemetry (QAO-954) -------------------------------------------------------
 
-# good_caller with id-token: write in both blocks, which v1.11 needs to send.
+# good_caller with id-token: write in both blocks, which v1.12 needs to send.
 ID_TOKEN='gsub("(?<i> *)statuses: write\n"; "\(.i)statuses: write\n\(.i)id-token: write\n")'
 # The base caller passes a token secret, so these add telemetry-token after it.
 TELEMETRY_SECRET='sub("QUALITYOPS_DEPENDABOT_ALERTS_TOKEN \\}\\}"; "QUALITYOPS_DEPENDABOT_ALERTS_TOKEN }}\n      telemetry-token: ${{ secrets.DEPENDABOT_TELEMETRY_TOKEN }}")'
@@ -1284,21 +1284,21 @@ has_risk() {
     [ "$(has_risk telemetry_off)" = "false" ]
 }
 
-@test "a v1.11 caller still passing the telemetry secrets is a risk" {
+@test "a v1.12 caller still passing the telemetry secrets is a risk" {
     repo_set ".caller.text |= ($ID_TOKEN | $TELEMETRY_SECRET)"
     run_audit
     [ "$(has_risk telemetry_secrets_unused)" = "true" ]
 }
 
-# A caller pinned to v1.10 needs the secrets, and grants no id-token.
-@test "a v1.10 caller sending with the secrets is told it stops at the re-pin" {
+# A caller pinned to v1.10 or v1.11 needs the secrets, and grants no id-token.
+@test "a v1.10 or v1.11 caller sending with the secrets is told it stops at the re-pin" {
     repo_set ".caller.text |= ($TELEMETRY_SECRET)"
     run_audit
     [ "$(has_risk telemetry_off)" = "true" ]
-    [[ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].detail')" == *"only v1.10 reads"* ]]
+    [[ "$(rec '.risks | map(select(.id == "telemetry_off")) | .[0].detail')" == *"only v1.10 and v1.11 read"* ]]
 }
 
-@test "a v1.10 caller passing the telemetry secrets is left alone" {
+@test "a v1.10 or v1.11 caller passing the telemetry secrets is left alone" {
     repo_set ".caller.text |= ($TELEMETRY_SECRET)"
     run_audit
     [ "$(has_risk telemetry_secrets_unused)" = "false" ]
