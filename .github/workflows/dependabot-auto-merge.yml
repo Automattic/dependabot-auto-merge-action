@@ -575,7 +575,7 @@ jobs:
                   env.APP_CONFIGURED == 'true' &&
                   steps.fast-track.outputs.active != 'true' &&
                   (steps.gate1.outputs.pass == 'false' || steps.gate1.outputs.cvss-usable == 'false')
-              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+              uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
               with:
                   client-id: ${{ secrets.app-client-id }}
                   private-key: ${{ secrets.app-private-key }}
@@ -2207,7 +2207,7 @@ jobs:
             - name: Mint the Dependabot alerts token from the GitHub App
               id: notify-app-token
               if: env.APP_CONFIGURED == 'true' && steps.failing-prs.outputs.any == 'true'
-              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+              uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
               with:
                   client-id: ${{ secrets.app-client-id }}
                   private-key: ${{ secrets.app-private-key }}
